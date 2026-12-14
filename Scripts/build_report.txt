@@ -1,0 +1,90 @@
+build_extra_iocs report
+built:       2026-12-13T22:27:05.000Z
+zimperium:   Zimperium/IOC clone  commit 1a6d751a5f66e7251a0b9b34d1bfa8f70c231771  (2026-11-30T18:21:02+01:00)
+mvt index:   MVT indicators folder  (values already there are skipped)
+note:        optional/bulk_otp_stealer.stix2 is counted below but is not committed; run build_extra_iocs.py to generate it.
+
+OUTPUT FILES (indicators by kind)
+  nation_state_spyware.stix2         total=    437  app_id=7  domain=224  ip=80  sha1=11  sha256=108  url=7
+  rat_trojan_stealer.stix2           total=   7416  app_id=9  domain=305  ip=46  md5=3980  sha256=3002  url=74
+  banking_fraud_phishing.stix2       total=   7075  domain=1375  ip=158  md5=971  sha256=4549  url=22
+  optional/watchlist_package_names.stix2 total=     73  app_id=73
+  optional/bulk_otp_stealer.stix2    total= 106025  sha256=106025
+
+PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of another set here)
+  DomainTools BTMOB Chrome-update lure 2026-12 (via ThreatCluster) added=    12  mvt_dup=    0  dup_here=    1
+  Lookout ProSpy (BITTER-linked) 2026-04                         added=    34  mvt_dup=    0  dup_here=    3
+  NCSC Appendix B package names (MOONSHINE/BADBAZAAR campaigns)  added=    73  mvt_dup=    0  dup_here=    0
+  NCSC BADBAZAAR advisory                                        added=    53  mvt_dup=    0  dup_here=   19
+  NCSC MOONSHINE advisory                                        added=    71  mvt_dup=    0  dup_here=    5
+  Zimperium zLabs 2023-Banking-Heist                             added=  2365  mvt_dup=    0  dup_here=    1
+  Zimperium zLabs 2024-03-Copybara                               added=    31  mvt_dup=    0  dup_here=    4
+  Zimperium zLabs 2024-07-OTP-Stealer                            added=106047  mvt_dup=    0  dup_here=   11
+  Zimperium zLabs 2024-09-Gigabud                                added=   108  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2024-10-FakeCall                               added=    46  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2024-10-Necro.N                                added=    57  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2024-10-TrickMo                                added=   109  mvt_dup=    0  dup_here=    1
+  Zimperium zLabs 2024-12-AppLite                                added=   231  mvt_dup=    0  dup_here=    1
+  Zimperium zLabs 2025-01-DoNot                                  added=    27  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-01-Fake-SBI-Rewards                       added=    97  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-01-PDF-Phishing                           added=   655  mvt_dup=    0  dup_here=    6
+  Zimperium zLabs 2025-02-FatBoyPanel                            added=   891  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-04-BTMOB-RAT                              added=     8  mvt_dup=   76  dup_here=    0
+  Zimperium zLabs 2025-04-Crocodilus                             added=    49  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-06-Virtualization                         added=    74  mvt_dup=    0  dup_here=    1
+  Zimperium zLabs 2025-07-DoubleTrouble                          added=    41  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-07-Konfety                                added=    26  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-07-SarangTrap                             added=   394  mvt_dup=    0  dup_here=   21
+  Zimperium zLabs 2025-08-Hookv3                                 added=    11  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-08-InfoStealers                           added=  2344  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-08-Lazarus                                added=    47  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-08-PhantomCard                            added=     8  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-08-PlayPraetors                           added=   116  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2025-10-ClayRat                                added=   844  mvt_dup=    0  dup_here=    5
+  Zimperium zLabs 2025-10-NFCStealer                             added=   944  mvt_dup=    0  dup_here=   11
+  Zimperium zLabs 2025-11-FantasyHUB                             added=   157  mvt_dup=    0  dup_here=    1
+  Zimperium zLabs 2025-12-ClayRatv3                              added=   823  mvt_dup=    0  dup_here=    9
+  Zimperium zLabs 2025-12-DroidLock                              added=    21  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-01-ArsinkRAT                              added=  1215  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-03-Oblivion-RAT                           added=    45  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-03-PixRevolution                          added=    18  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-03-TaxiSpyRat                             added=    60  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-04-Multiple-Bankers                       added=   238  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-05-CarrierBillingFraud                    added=   220  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-06-EvilTokens                             added=   323  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-06-Rokarolla                              added=    40  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-06-WCPhishing                             added=    67  mvt_dup=    0  dup_here=   13
+  Zimperium zLabs 2026-07-GoldPickaxe                            added=    30  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-07-RedWing                                added=   112  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-08-RecruitTrap                            added=    47  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-08-ToxicPanda                             added=   177  mvt_dup=    0  dup_here=    2
+  Zimperium zLabs 2026-09-MantaxOtax                             added=   207  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-09-RatHat                                 added=   178  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-10-CorunaDarkSword                        added=   205  mvt_dup=    0  dup_here=  205
+  Zimperium zLabs 2026-11-ArticRAT                               added=    97  mvt_dup=    0  dup_here=   15
+  Zimperium zLabs 2026-12-MeiloStudio                            added=    50  mvt_dup=    0  dup_here=    0
+  Zimperium zLabs 2026-Banking-Heist                             added=   883  mvt_dup=    0  dup_here=  289
+
+REJECTED / NOT CONVERTED (reason: count, first 5 examples)
+  URL contains '=' or a quote/space; MVT cannot load it from a pattern: 3
+      2025-12-ClayRatv3/urls.csv: https://www.dropbox.com/scl/fi/7gfngj7d9x70jxgiianhe/3.apk?rlkey=wpxplaz2cu0prjwm7u242z8dq&st=g0udnq7q&dl=1
+      2025-12-ClayRatv3/urls.csv: https://www.dropbox.com/scl/fi/yr33prk346dlcp8bipp1c/3.apk?rlkey=dro8flhzloeq9at0uccu7zvk4&st=ekebxc0m&dl=1
+      2025-12-ClayRatv3/urls.csv: https://www.dropbox.com/scl/fi/puzlgtydk3ylzaisi1abn/3.apk?rlkey=vgu08dt2nr8cnrord33qyzn84&st=fr7r887p&dl=1
+  file skipped: capability table, no indicators: 1
+      2026-10-CorunaDarkSword/native_module_inventory.csv: (native_module_inventory.csv)
+  file skipped: legitimate apps that Konfety copies; flagging them would flag the real apps: 1
+      2025-07-Konfety/mimicked-packages.csv: (mimicked-packages.csv)
+  mainstream app id left out of the watchlist: 26
+      ncsc-appendix-b: com.apkpure.aegon
+      ncsc-appendix-b: com.adobe.reader
+      ncsc-appendix-b: com.netflix.Speedtest
+      ncsc-appendix-b: com.alphainventor.filemanager
+      ncsc-appendix-b: com.camerasideas.instashot
+  network_indicators type not usable by MVT: cert_subject: 2
+      2026-10-CorunaDarkSword/network_indicators.csv: *.ipnewadminshop.shop
+      2026-10-CorunaDarkSword/network_indicators.csv: stocktrendpilot.net
+  network_indicators type not usable by MVT: uri_path: 1
+      2026-10-CorunaDarkSword/network_indicators.csv: /api/ip-sync/sync
+  private/reserved IP address (not routable on the internet): 2
+      2026-11-ArticRAT/c2.csv: 10.104.41.250
+      2026-11-ArticRAT/c2.csv: 10.154.232.250

@@ -1,0 +1,17 @@
+Values read from reports but not converted to STIX2 (MVT cannot match them):
+{
+  "ncsc_badbazaar_c2_tls_certificates": [
+    {
+      "md5": "ee6e0fc26e94e5b2e52d57ac035b36ff",
+      "sha1": "10f8806c72bf5d56efa41c430e8692d55dd49674",
+      "sha256": "1e72d5a908c6fcb4b59b65973ec8d4cf4c57b31e2b4973e72b8b85b4a6a0b9f7"
+    },
+    {
+      "md5": "46923e10db90bde295960851245f199a",
+      "sha1": "87a3d3f9bb6c78a5e71cfdf9975ca6a083dd5ebc",
+      "sha256": "72e321bca1437eaf4a40b677cae5e09c5971fc3b972b11494712e62db3db1baa"
+    }
+  ],
+  "ncsc_badbazaar_certificate_subject": "CN=WIN-50QO3EIRQVP",
+  "ncsc_badbazaar_registrant_emails": "six WHOIS registrant e-mail addresses are listed in the NCSC advisory; not reproduced here"
+}

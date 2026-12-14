@@ -1,0 +1,960 @@
+#!/usr/bin/env bash
+#
+# ios_forensic.sh - iOS acquisition + analysis orchestrator (Linux)
+#
+# Wraps: libimobiledevice tools (idevice_id, ideviceinfo, idevicepair,
+# idevicebackup2, idevicecrashreport, idevicesyslog, idevicediagnostics,
+# ideviceinstaller, ideviceprovision, idevicedate), mvt-ios, and optionally
+# pymobiledevice3, yara, clamscan, python3 (stdlib only).
+#
+# Every output goes under one timestamped case folder created automatically.
+# All commands are logged (UTC start/end + exit code); the whole case is hashed
+# (SHA256SUMS) at the end.
+#
+# What this can and cannot get: without a jailbreak / full-filesystem tool, the
+# reachable data is: lockdown/device info, installed apps, provisioning and
+# configuration profiles, crash reports, live syslog, diagnostics, an iTunes-
+# style backup (best encrypted), and a sysdiagnose you trigger by hand. MVT
+# analyses the backup (check-backup) and sysdiagnose (check-sysdiagnose).
+# Full-filesystem dumps (mvt-ios check-fs) need a separate acquisition method.
+#
+# Requires Linux with GNU coreutils/findutils/grep (find -print0, stat, xargs -P).
+# No install locations or usernames are assumed; tools come from PATH.
+#
+# Written against MVT 2026.11.30 and libimobiledevice 1.3.0 man pages;
+# not run against a live iPhone by the author.
+#
+set -uo pipefail
+umask 077
+
+SCRIPT_VERSION="1.0.0"
+
+# ----------------------------------------------------------------- defaults
+CASE_ID=""
+EXAMINER="${USER:-unknown}"
+UDID=""
+OUTROOT="$PWD/cases"
+SYSLOG_SECONDS=60
+SYSDIAGNOSE=0
+SKIP_BACKUP=0
+ENCRYPT=0
+FAST=0
+AUTO_INSTALL=0
+OUT_GIVEN=0
+BACKUP_TOOL="idevicebackup2"
+BACKUP_DEBUG=0
+STALL_TIMEOUT=900
+STALLED=0
+OFFLINE=0
+ARCHIVE=0
+LOCK=1
+declare -a EXTRA_IOCS=() IOC_DIRS=() YARA_RULES=() FAILED=() PHASES=()
+QUIET_FAIL=0
+OK_RC=0
+FINALIZED=0
+MAINLOG=/dev/null
+CMDLOG=/dev/null
+
+usage() {
+  cat <<'EOF'
+Usage: ios_forensic.sh [options]
+
+  -c, --case ID           Case ID (default: ios_<UTC timestamp>)
+  -e, --examiner NAME     Examiner name recorded in case_info.txt
+  -u, --udid UDID         Device UDID (required if more than one device attached)
+  -o, --out DIR           Output root (default: asks interactively; ./cases if non-interactive)
+  -i, --ioc FILE          Extra STIX2 IOC file (repeatable)
+      --ioc-dir DIR       Load every *.stix2 directly inside DIR as extra IOCs (repeatable)
+  -y, --yara PATH         YARA rules file or directory (repeatable)
+      --syslog-seconds N  Live syslog capture length (default 60, 0 = skip)
+      --sysdiagnose       Capture a sysdiagnose via pymobiledevice3 (you trigger it
+                          on the device: Power + Vol Up + Vol Down briefly) and
+                          run mvt-ios check-sysdiagnose on it
+      --encrypt-backup    If the device backup is not encrypted, enable backup
+                          encryption (interactive password) before backing up.
+                          This changes a device setting until turned off again:
+                          idevicebackup2 -u UDID encryption off
+      --skip-backup       Skip the backup (and MVT backup analysis)
+      --fast              mvt-ios check-backup --fast
+      --offline           Do not run "mvt-ios download-iocs"
+      --archive           Create <case>.tar.gz + .sha256 next to the case folder
+      --no-lock           Do not chmod -R a-w the case folder at the end
+      --auto-install      Install missing tools without asking (apt packages, pipx)
+      --backup-tool T     idevicebackup2 (default) or pymobiledevice3
+      --backup-debug      Run idevicebackup2 with -d (protocol debug log in logs/)
+      --stall-timeout N   Seconds without any new data in the backup folder before the
+                          backup is treated as stalled (default 900, 0 = never)
+  -h, --help              Show this help
+
+Environment:
+  MVT_IOS_BACKUP_PASSWORD   backup password for decrypt-backup (otherwise prompted;
+                            never placed on a command line)
+EOF
+}
+
+# ------------------------------------------------------------ arg parsing
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c|--case)            CASE_ID="${2:?}"; shift 2 ;;
+    -e|--examiner)        EXAMINER="${2:?}"; shift 2 ;;
+    -u|--udid)            UDID="${2:?}"; shift 2 ;;
+    -o|--out)             OUTROOT="${2:?}"; OUT_GIVEN=1; shift 2 ;;
+    -i|--ioc)             EXTRA_IOCS+=("${2:?}"); shift 2 ;;
+    --ioc-dir)            IOC_DIRS+=("${2:?}"); shift 2 ;;
+    -y|--yara)            YARA_RULES+=("${2:?}"); shift 2 ;;
+    --syslog-seconds)     SYSLOG_SECONDS="${2:?}"; shift 2 ;;
+    --sysdiagnose)        SYSDIAGNOSE=1; shift ;;
+    --encrypt-backup)     ENCRYPT=1; shift ;;
+    --skip-backup)        SKIP_BACKUP=1; shift ;;
+    --fast)               FAST=1; shift ;;
+    --offline)            OFFLINE=1; shift ;;
+    --archive)            ARCHIVE=1; shift ;;
+    --no-lock)            LOCK=0; shift ;;
+    --auto-install)       AUTO_INSTALL=1; shift ;;
+    --backup-tool)        BACKUP_TOOL="${2:?}"; shift 2 ;;
+    --backup-debug)       BACKUP_DEBUG=1; shift ;;
+    --stall-timeout)      STALL_TIMEOUT="${2:?}"; shift 2 ;;
+    -h|--help)            usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+case "$BACKUP_TOOL" in idevicebackup2|pymobiledevice3) ;; *) echo "bad --backup-tool" >&2; exit 2 ;; esac
+case "$STALL_TIMEOUT" in ''|*[!0-9]*) echo "bad --stall-timeout" >&2; exit 2 ;; esac
+case "$SYSLOG_SECONDS" in ''|*[!0-9]*) echo "bad --syslog-seconds" >&2; exit 2 ;; esac
+for d in "${IOC_DIRS[@]}"; do
+  [ -d "$d" ] || { echo "--ioc-dir: not a folder: $d" >&2; exit 2; }
+  mapfile -t _found < <(find "$d" -maxdepth 1 -type f -name '*.stix2' 2>/dev/null | LC_ALL=C sort)
+  [ "${#_found[@]}" -gt 0 ] || { echo "--ioc-dir: no .stix2 files directly inside: $d" >&2; exit 2; }
+  EXTRA_IOCS+=("${_found[@]}")
+done
+
+# ---------------------------------------------------------------- helpers
+ts()   { date -u +%Y-%m-%dT%H:%M:%SZ; }
+have() { command -v "$1" >/dev/null 2>&1; }
+log()  { local lvl="$1"; shift; printf '%s [%s] %s\n' "$(ts)" "$lvl" "$*" | tee -a "$MAINLOG" >&2; }
+die()  { log ERROR "$*"; exit 1; }
+phase() { PHASES+=("$1"); log INFO "=== $1 ==="; }
+
+# Under sudo, PATH is reset and tools installed for the invoking user disappear.
+# If a tool is missing and we are running via sudo, ask the invoking user's own
+# login shell where it lives and prepend that directory to PATH. No install
+# locations are assumed. (A PATH set only in an interactive rc file, such as
+# .zshrc, is not visible this way; use: sudo env "PATH=$PATH" ./script ...)
+INVOKER_HOME=""
+INVOKER_SHELL=""
+if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+  INVOKER_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  INVOKER_SHELL="$(getent passwd "$SUDO_USER" | cut -d: -f7)"
+  [ -x "$INVOKER_SHELL" ] || INVOKER_SHELL="$(command -v bash)"
+fi
+resolve_tool() {
+  local t="$1" p
+  have "$t" && return 0
+  [ -n "$INVOKER_HOME" ] || return 1
+  p="$(sudo -u "$SUDO_USER" -H "$INVOKER_SHELL" -lc "command -v $t" 2>/dev/null | tail -n 1)"
+  if [ -n "$p" ] && [ -x "$p" ]; then PATH="$(dirname "$p"):$PATH"; export PATH; return 0; fi
+  return 1
+}
+# Ask MVT's own Python where it keeps indicators, so no path is assumed.
+# (MVT honours MVT_DATA_FOLDER; this reports whatever it will actually use.)
+mvt_indicators_dir() {
+  local exe line sb=()
+  exe="$(command -v "$1")" || return 1
+  line="$(head -n 1 "$exe" 2>/dev/null)"
+  case "$line" in '#!'*) ;; *) return 1 ;; esac
+  read -r -a sb <<<"${line#\#!}"
+  "${sb[@]}" -c 'from mvt.common.indicators import MVT_INDICATORS_FOLDER as d; print(d)' 2>/dev/null
+}
+
+need_tool() {
+  resolve_tool "$1" && return 0
+  echo "ERROR: required tool not found: $1" >&2
+  if [ "$1" = "idevice_id" ] || [ "$1" = "ideviceinfo" ] || [ "$1" = "idevicepair" ] || [ "$1" = "idevicebackup2" ]; then
+    echo "  Install the libimobiledevice command-line utilities and usbmuxd (package names vary by distro)." >&2
+  fi
+  if [ -n "$INVOKER_HOME" ]; then
+    echo "  Running under sudo resets PATH. Either run without sudo, or keep your PATH:" >&2
+    echo "    sudo env \"PATH=\$PATH\" $0 ..." >&2
+  fi
+  exit 1
+}
+
+# run LABEL OUTFILE CMD...  : capture stdout to OUTFILE, stderr to OUTFILE.stderr,
+# log command + UTC times + rc to commands.tsv, never abort the script.
+# OK_RC: one extra exit code treated as success (e.g. 124 for timeout).
+run() {
+  local label="$1" out="$2" start rc; shift 2
+  mkdir -p "$(dirname "$out")"
+  start=$(ts)
+  "$@" >"$out" 2>"$out.stderr" </dev/null
+  rc=$?
+  [ -s "$out.stderr" ] || rm -f "$out.stderr"
+  printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
+  [ "$OK_RC" -ne 0 ] && [ "$rc" -eq "$OK_RC" ] && rc=0
+  if [ "$rc" -ne 0 ]; then
+    FAILED+=("$label (rc=$rc)")
+    [ "$QUIET_FAIL" -eq 1 ] || log WARN "$label failed (rc=$rc)"
+  fi
+  return "$rc"
+}
+
+# ---------------------------------------------------------------- ClamAV progress
+# clamscan has no progress output of its own. clamav_scan runs it with per-file
+# output and, in the background, compares the files it has finished (read from
+# that output) with a size list built beforehand. Status line: percent (by bytes,
+# approximate: archives take longer than their size suggests), files, MiB,
+# elapsed, seconds since the last file finished, and the file it has open now,
+# so a long single file is distinguishable from a hang.
+CLAM_MON=""
+CLAM_SIZES=""
+CLAM_TICK="${CLAM_TICK:-5}"
+stop_clam_monitor() {
+  if [ -n "$CLAM_MON" ]; then
+    kill "$CLAM_MON" 2>/dev/null
+    wait "$CLAM_MON" 2>/dev/null
+    CLAM_MON=""
+    [ "$IS_TTY" -eq 0 ] || printf '\r\033[K' >&2
+  fi
+  if [ -n "$CLAM_SIZES" ]; then rm -f "$CLAM_SIZES"; CLAM_SIZES=""; fi
+}
+# Runs in the background: clamav_progress OUTFILE SIZES TOTAL_FILES TOTAL_BYTES
+clamav_progress() {
+  local out="$1" sizes="$2" tf="$3" tb="$4"
+  local t0 now el pid cur tgt fd cols line df=0 db=0 pct=0 lastf=-1 lastchg lastlog lastpct=-10 idle
+  t0="$(date +%s)"; lastchg="$t0"; lastlog="$t0"
+  while sleep "$CLAM_TICK"; do
+    now="$(date +%s)"; el=$((now - t0))
+    read -r df db < <(awk -F'\t' 'NR==FNR {sz[$2]=$1; next} {p=$0; sub(/: [^:]*$/, "", p); if (p in sz) {f++; b+=sz[p]}} END {print f+0, b+0}' "$sizes" "$out" 2>/dev/null) || true
+    if [ "$tb" -gt 0 ]; then pct=$((db * 100 / tb)); elif [ "$tf" -gt 0 ]; then pct=$((df * 100 / tf)); else pct=0; fi
+    [ "$pct" -le 99 ] || pct=99   # 100% is only reported when clamscan has exited
+    if [ "$df" -ne "$lastf" ]; then lastf="$df"; lastchg="$now"; fi
+    idle=$((now - lastchg))
+    cur=""
+    pid="$(pgrep -P "$$" -x clamscan 2>/dev/null | head -n 1)"
+    if [ -n "$pid" ]; then
+      for fd in /proc/"$pid"/fd/*; do
+        tgt="$(readlink "$fd" 2>/dev/null)" || continue
+        # ignore clamscan's own output, stderr and log files (under scans/ and logs/)
+        if [ -f "$tgt" ]; then
+          case "$tgt" in
+            "$SC"/*|"$CASE"/logs/*) ;;
+            "$CASE"/*) cur="${tgt#"$CASE"/}" ;;
+          esac
+        fi
+      done
+    fi
+    [ "${#cur}" -le 50 ] || cur="...${cur: -47}"
+    line="$(printf 'clamscan %d%% | %d/%d files | %d/%d MiB | %02d:%02d:%02d | last file %ds ago | %s' \
+      "$pct" "$df" "$tf" "$((db / 1048576))" "$((tb / 1048576))" "$((el / 3600))" "$((el % 3600 / 60))" "$((el % 60))" "$idle" "$cur")"
+    if [ "$IS_TTY" -eq 1 ]; then
+      cols="$(stty size <&2 2>/dev/null | awk '{print $2}')"
+      { [ -n "$cols" ] && [ "$cols" -gt 20 ]; } || cols=100
+      printf '\r\033[K%s' "${line:0:$((cols - 1))}" >&2
+    fi
+    if [ $((pct - lastpct)) -ge 10 ] || [ $((now - lastlog)) -ge 300 ]; then
+      printf '%s [INFO] %s\n' "$(ts)" "$line" >>"$MAINLOG"
+      [ "$IS_TTY" -eq 1 ] || printf '%s [INFO] %s\n' "$(ts)" "$line" >&2
+      lastpct="$pct"; lastlog="$now"
+    fi
+  done
+}
+# clamav_scan TARGET_DIR...  (output: $SC/clamav_output.txt, $SC/clamav_infected.txt)
+clamav_scan() {
+  local sb=() tf=0 tb=0 crc qf_prev
+  CLAM_SIZES="$(mktemp "${TMPDIR:-/tmp}/clamsizes.XXXXXX" 2>/dev/null)" || CLAM_SIZES=""
+  if [ -n "$CLAM_SIZES" ]; then
+    find "$@" -type f -printf '%s\t%p\n' >"$CLAM_SIZES" 2>/dev/null
+    tf="$(wc -l <"$CLAM_SIZES")"
+    tb="$(awk -F'\t' '{s+=$1} END {print s+0}' "$CLAM_SIZES")"
+    log INFO "clamscan: $tf files, $((tb / 1048576)) MiB to scan (percent is by bytes, approximate; first update after the signature database loads)"
+  fi
+  have stdbuf && sb=(stdbuf -oL)
+  if [ -n "$CLAM_SIZES" ] && [ "$tf" -gt 0 ] && have pgrep; then
+    clamav_progress "$SC/clamav_output.txt" "$CLAM_SIZES" "$tf" "$tb" &
+    CLAM_MON=$!
+  fi
+  qf_prev="$QUIET_FAIL"; QUIET_FAIL=1
+  run clamscan "$SC/clamav_output.txt" ${sb[@]+"${sb[@]}"} clamscan -r --log="$SC/clamav.log" "$@"
+  crc=$?
+  QUIET_FAIL="$qf_prev"
+  if [ "$crc" -eq 1 ]; then
+    # exit 1 means infected files were found: a finding, not a failed command
+    [ "${#FAILED[@]}" -eq 0 ] || unset 'FAILED[${#FAILED[@]}-1]'
+  elif [ "$crc" -ne 0 ]; then
+    log WARN "clamscan failed (rc=$crc); see $SC/clamav_output.txt.stderr"
+  fi
+  stop_clam_monitor
+  grep -E ': [^:]* FOUND$' "$SC/clamav_output.txt" >"$SC/clamav_infected.txt" 2>/dev/null
+  log INFO "clamscan 100%: finished; infected files: $(wc -l <"$SC/clamav_infected.txt") (scans/clamav_infected.txt)"
+}
+
+# run_tee LABEL OUTFILE CMD... : stdin stays attached, output shown live.
+run_tee() {
+  local label="$1" out="$2" start rc; shift 2
+  mkdir -p "$(dirname "$out")"
+  start=$(ts)
+  PYTHONUNBUFFERED=1 "$@" 2>&1 | tee "$out"
+  rc=${PIPESTATUS[0]}
+  printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
+  if [ "$rc" -ne 0 ]; then FAILED+=("$label (rc=$rc)"); log WARN "$label failed (rc=$rc)"; fi
+  return "$rc"
+}
+
+# run_tty LABEL CMD... : fully interactive.
+run_tty() {
+  local label="$1" start rc; shift
+  start=$(ts)
+  "$@"
+  rc=$?
+  printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
+  if [ "$rc" -ne 0 ]; then FAILED+=("$label (rc=$rc)"); log WARN "$label failed (rc=$rc)"; fi
+  return "$rc"
+}
+
+# stall_diag N BDIR LOGFILE : snapshot written when a backup stops making progress.
+stall_diag() {
+  local f="$BK/stall_diag_$1.txt"
+  {
+    echo "stall detected: $(ts)  (backup folder size unchanged for ${STALL_TIMEOUT}s)"
+    echo; echo "== host free space";            df -h "$BK" 2>&1
+    echo; echo "== backup folder size (bytes)"; du -sb "$2" 2>&1
+    echo; echo "== 25 most recently written files (the path shows where it stopped)"
+    find "$2" -type f -printf '%T+ %s %p\n' 2>/dev/null | sort -r | head -n 25
+    echo; echo "== last 40 lines of the backup log"
+    tr '\r' '\n' <"$3" | tail -n 40
+    echo; echo "== device still reachable?"
+    idevice_id -l 2>&1
+    idevicepair -u "$UDID" validate 2>&1
+    ideviceinfo -u "$UDID" -k ProductVersion 2>&1
+    echo; echo "== usbmuxd";                    pgrep -a usbmuxd 2>&1
+    echo; echo "== kernel log tail (USB resets / disconnects)"; dmesg 2>&1 | tail -n 60
+  } >"$f" 2>&1
+  log WARN "stall diagnostics written: ${f#"$CASE"/}"
+}
+
+# backup_watched LABEL LOGFILE BDIR CMD... : run a backup in the background and
+# watch the backup folder. If its size does not change for STALL_TIMEOUT seconds
+# it is treated as stalled: diagnostics are saved and (after asking, if
+# interactive) the process is stopped. Sets STALLED=1 in that case.
+backup_watched() {
+  local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now n=0 ans
+  shift 3
+  start=$(ts); STALLED=0
+  mkdir -p "$(dirname "$out")"
+  PYTHONUNBUFFERED=1 "$@" >"$out" 2>&1 </dev/null &
+  pid=$!
+  changed=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -0 "$pid" 2>/dev/null || break
+    size="$(du -sb "$bdir" 2>/dev/null | cut -f1)"
+    printf '\r%s bytes in backup | %s        ' "${size:-?}" \
+      "$(tail -c 400 "$out" 2>/dev/null | tr '\r' '\n' | tail -n 1 | cut -c1-70)" >&2
+    now=$(date +%s)
+    if [ "$size" != "$last" ]; then last="$size"; changed=$now; fi
+    if [ "$STALL_TIMEOUT" -gt 0 ] && [ $((now - changed)) -ge "$STALL_TIMEOUT" ]; then
+      n=$((n + 1)); echo >&2
+      stall_diag "$n" "$bdir" "$out"
+      if [ "$IS_TTY" -eq 1 ]; then
+        read -r -p "No new backup data for ${STALL_TIMEOUT}s. Keep waiting? [y/N] " ans
+        case "$ans" in y|Y|yes|YES) changed=$(date +%s); continue ;; esac
+      fi
+      STALLED=1
+      log WARN "backup stalled; stopping it"
+      kill -INT "$pid" 2>/dev/null; sleep 15
+      kill -TERM "$pid" 2>/dev/null; sleep 5
+      kill -KILL "$pid" 2>/dev/null
+      break
+    fi
+  done
+  echo >&2
+  wait "$pid" 2>/dev/null; rc=$?
+  [ "$STALLED" -eq 0 ] || rc=124
+  printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
+  if [ "$rc" -ne 0 ]; then FAILED+=("$label (rc=$rc)"); log WARN "$label failed (rc=$rc)"; fi
+  return "$rc"
+}
+
+# ------------------------------------------------- interactive install helpers
+IS_TTY=0
+[ -t 0 ] && [ -t 2 ] && IS_TTY=1
+PM=""
+have apt-get && PM="apt-get"
+
+# ask_yn QUESTION : yes/no prompt. Non-interactive runs answer "no" unless
+# --auto-install was given.
+ask_yn() {
+  local q="$1" a
+  if [ "$AUTO_INSTALL" -eq 1 ]; then echo "$q [auto-yes]" >&2; return 0; fi
+  [ "$IS_TTY" -eq 1 ] || return 1
+  read -r -p "$q [y/N] " a
+  case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# run_priv CMD... : show the command, then run it as root (via sudo if needed).
+run_priv() {
+  echo "  -> $*" >&2
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+apt_install() {
+  if [ -z "$PM" ]; then
+    echo "Automatic OS-package install is only supported with apt-get (Debian/Ubuntu/Kali). Install manually: $*" >&2
+    return 1
+  fi
+  run_priv apt-get install -y "$@" && return 0
+  if ask_yn "Install failed. Run 'apt-get update' and retry?"; then
+    run_priv apt-get update && run_priv apt-get install -y "$@"
+  else
+    return 1
+  fi
+}
+
+# pipx runs as the invoking (non-root) user so tools land in that user's pipx home.
+pipx_as_user() {
+  if [ -n "$INVOKER_HOME" ]; then sudo -u "$SUDO_USER" -H env "PATH=$PATH" pipx "$@"; else pipx "$@"; fi
+}
+pipx_install() {   # pipx_install PYPI_NAME
+  local bin
+  if ! resolve_tool pipx; then
+    ask_yn "pipx is needed to install $1. Install the OS package 'pipx' now?" && apt_install pipx || return 1
+    resolve_tool pipx || { echo "pipx still not found" >&2; return 1; }
+  fi
+  echo "  -> pipx install $1  (from PyPI)" >&2
+  pipx_as_user install "$1" || return 1
+  bin="$(pipx_as_user environment --value PIPX_BIN_DIR 2>/dev/null | tail -n 1)"
+  if [ -n "$bin" ] && [ -d "$bin" ]; then
+    PATH="$bin:$PATH"; export PATH
+  else
+    echo "Installed, but pipx's bin directory could not be determined. Run 'pipx ensurepath', open a new shell and re-run." >&2
+    return 1
+  fi
+}
+
+# offer_install TOOL apt PKG...   |   offer_install TOOL pipx PYPI_NAME
+offer_install() {
+  local tool="$1" method="$2"; shift 2
+  case "$method" in
+    apt)  ask_yn "'$tool' is not installed. Install OS package(s): $*?" && apt_install "$@" ;;
+    pipx) ask_yn "'$tool' is not installed. Install '$1' with pipx (from PyPI)?" && pipx_install "$1" ;;
+  esac
+  resolve_tool "$tool"
+}
+require_tool() {
+  resolve_tool "$1" && return 0
+  offer_install "$@" && return 0
+  [ "$IS_TTY" -eq 1 ] || [ "$AUTO_INSTALL" -eq 1 ] \
+    || echo "  ('$1' is missing: run in a terminal to be offered installation, or pass --auto-install)" >&2
+  need_tool "$1"
+}
+
+# expand_path P : expand a leading ~ (invoking user's home under sudo) and
+# make the path absolute without requiring it to exist.
+expand_path() {
+  local p="$1" h="${INVOKER_HOME:-$HOME}"
+  case "$p" in \~) p="$h" ;; \~/*) p="$h/${p#\~/}" ;; esac
+  realpath -m -- "$p"
+}
+
+# ensure_dir D : create D (and parents) if missing; under sudo, hand any newly
+# created directories to the invoking user. Never errors just because D is new.
+ensure_dir() {
+  local d="$1" new="$1" parent
+  if [ -e "$d" ]; then
+    [ -d "$d" ] && [ -w "$d" ] && return 0
+    echo "Not a writable directory: $d" >&2; return 1
+  fi
+  parent="$(dirname "$new")"
+  while [ ! -e "$parent" ] && [ "$parent" != "/" ]; do new="$parent"; parent="$(dirname "$new")"; done
+  mkdir -p "$d" 2>/dev/null || { echo "Cannot create directory: $d (check permissions)" >&2; return 1; }
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ]; then
+    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$new" 2>/dev/null
+  fi
+  [ -w "$d" ] || { echo "Directory not writable: $d" >&2; return 1; }
+  return 0
+}
+
+# choose_outroot : prompt for the save location (unless --out was given or the
+# run is non-interactive), create it if missing, and keep asking until usable.
+choose_outroot() {
+  local ans
+  if [ "$OUT_GIVEN" -eq 0 ] && [ "$IS_TTY" -eq 1 ]; then
+    while :; do
+      read -r -e -i "$OUTROOT" -p "Save location for case output (created if missing): " ans
+      [ -n "$ans" ] || ans="$OUTROOT"
+      ans="$(expand_path "$ans")"
+      if ensure_dir "$ans"; then OUTROOT="$ans"; break; fi
+      echo "  Try another location." >&2
+    done
+  else
+    OUTROOT="$(expand_path "$OUTROOT")"
+    ensure_dir "$OUTROOT" || { echo "ERROR: cannot use output location: $OUTROOT" >&2; exit 1; }
+  fi
+}
+
+# ------------------------------------------- hard requirements (no case dir yet)
+preflight_tools() {
+  need_tool sha256sum
+  require_tool python3 apt python3
+  local t
+  for t in idevice_id ideviceinfo idevicepair idevicebackup2; do
+    require_tool "$t" apt libimobiledevice-utils usbmuxd
+  done
+  require_tool mvt-ios pipx mvt
+  if [ "$SYSDIAGNOSE" -eq 1 ] || [ "$BACKUP_TOOL" = "pymobiledevice3" ]; then
+    require_tool pymobiledevice3 pipx pymobiledevice3
+  fi
+  local names=() pkgs=()
+  opt() { resolve_tool "$1" || { names+=("$1"); pkgs+=("$2"); }; }
+  opt ideviceinstaller ideviceinstaller; opt yara yara; opt clamscan clamav; opt file file
+  if [ "${#names[@]}" -gt 0 ]; then
+    echo "Optional tools not installed: ${names[*]}" >&2
+    if ask_yn "Install them now (OS packages: ${pkgs[*]})?"; then
+      apt_install "${pkgs[@]}" || echo "Optional install failed; continuing without them." >&2
+    fi
+  fi
+  if ! resolve_tool pymobiledevice3; then
+    echo "Optional: pymobiledevice3 adds configuration-profile listing, app list, crash pull and sysdiagnose." >&2
+    ask_yn "Install pymobiledevice3 with pipx (from PyPI)?" && pipx_install pymobiledevice3
+  fi
+}
+preflight_tools
+choose_outroot
+
+# --------------------------------------------------------------- case dir
+[ -n "$CASE_ID" ] || CASE_ID="ios_$(date -u +%Y%m%dT%H%M%SZ)"
+CASE_ID="${CASE_ID//[^A-Za-z0-9._-]/_}"
+CASE="$OUTROOT/${CASE_ID}"
+[ ! -e "$CASE" ] || { echo "case folder already exists: $CASE" >&2; exit 1; }
+mkdir -p "$CASE"/{logs,iocs/extra,device,apps,profiles,crash,syslog,diagnostics,sysdiagnose,backup,mvt,scans} \
+  || { echo "cannot create $CASE" >&2; exit 1; }
+CASE="$(cd "$CASE" && pwd)"
+MAINLOG="$CASE/logs/main.log"
+CMDLOG="$CASE/logs/commands.tsv"
+printf 'start_utc\tend_utc\trc\tlabel\tcommand\n' >"$CMDLOG"
+
+# ------------------------------------------------------------- finalizing
+summarize_findings() {
+  local out="$CASE/FINDINGS.txt"
+  python3 - "$CASE" >"$out" 2>&1 <<'PY'
+import json, os, sys
+case = sys.argv[1]
+mvt = os.path.join(case, "mvt")
+total = 0
+print("MVT detections (*_detected.json) and alerts.json")
+print("-" * 60)
+for d, _, files in os.walk(mvt):
+    for f in sorted(files):
+        p = os.path.join(d, f)
+        rel = os.path.relpath(p, case)
+        if f.endswith("_detected.json"):
+            try:
+                n = len(json.load(open(p, encoding="utf-8")))
+            except Exception as e:
+                n = "unreadable (%s)" % e
+            print("DETECTED\t%s\t%s" % (n, rel)); total += 1
+        elif f == "alerts.json":
+            try:
+                data = json.load(open(p, encoding="utf-8"))
+                levels = {}
+                for a in data if isinstance(data, list) else []:
+                    lv = str(a.get("level", "?")) if isinstance(a, dict) else "?"
+                    levels[lv] = levels.get(lv, 0) + 1
+                print("ALERTS\t%s\t%s" % (levels or len(data), rel))
+            except Exception as e:
+                print("ALERTS\tunreadable (%s)\t%s" % (e, rel))
+print("-" * 60)
+print("detected-files: %d" % total)
+for name in ("scans/flagged_executables.txt", "scans/interesting_paths.txt",
+             "profiles/config_profiles.txt", "profiles/provisioning_list.txt"):
+    p = os.path.join(case, name)
+    if os.path.isfile(p):
+        n = sum(1 for _ in open(p, errors="replace"))
+        print("%s\t%d lines" % (name, n))
+PY
+}
+
+write_report() {
+  {
+    echo "ios_forensic.sh $SCRIPT_VERSION"
+    echo "case:       $CASE_ID"
+    echo "examiner:   $EXAMINER"
+    echo "device:     ${UDID:-none}"
+    echo "finished:   $(ts)"
+    echo
+    echo "Phases:"
+    printf '  - %s\n' "${PHASES[@]}"
+    echo
+    echo "Failed/non-zero commands: ${#FAILED[@]}"
+    [ "${#FAILED[@]}" -eq 0 ] || printf '  - %s\n' "${FAILED[@]:0:200}"
+    echo
+    echo "Findings summary: FINDINGS.txt"
+    echo "Command log:      logs/commands.tsv"
+    echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
+  } >"$CASE/REPORT.txt"
+}
+
+finalize() {
+  [ "$FINALIZED" -eq 0 ] || return 0
+  FINALIZED=1
+  stop_clam_monitor
+  unset MVT_IOS_BACKUP_PASSWORD
+  [ -d "$CASE" ] || return 0
+  log INFO "finalizing: findings, report, manifest"
+  summarize_findings
+  write_report
+  ( cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
+      | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS )
+  # No writes inside $CASE after this point (manifest must stay valid).
+  if [ "$ARCHIVE" -eq 1 ]; then
+    tar -C "$(dirname "$CASE")" -czf "$CASE.tar.gz" "$(basename "$CASE")" \
+      && ( cd "$(dirname "$CASE")" && sha256sum "$(basename "$CASE").tar.gz" >"$(basename "$CASE").tar.gz.sha256" ) \
+      && echo "archive: $CASE.tar.gz" >&2
+  fi
+  if [ -n "${SUDO_UID:-}" ] && [ "$(id -u)" -eq 0 ]; then
+    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$CASE" "$CASE".tar.gz* 2>/dev/null
+  fi
+  [ "$LOCK" -eq 0 ] || chmod -R a-w "$CASE" 2>/dev/null
+  echo "done. case folder: $CASE" >&2
+  echo "manifest sha256: $(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" >&2
+  echo "findings:        $CASE/FINDINGS.txt" >&2
+}
+trap finalize EXIT
+trap 'log WARN "signal received, finalizing"; exit 130' INT TERM
+
+# --------------------------------------------------------------- preflight
+phase "preflight"
+for t in idevicecrashreport idevicesyslog idevicediagnostics ideviceinstaller ideviceprovision idevicedate pymobiledevice3 yara clamscan file; do
+  resolve_tool "$t" || log INFO "optional: $t not installed"
+done
+if ! pgrep -x usbmuxd >/dev/null 2>&1; then
+  log WARN "usbmuxd does not appear to be running; start its service for your init system"
+fi
+{
+  echo "script_version: $SCRIPT_VERSION"
+  echo "host_utc:       $(ts)"
+  echo "host_tz:        $(date +%Z) ($(date +%z))"
+  echo "host_uname:     $(uname -a)"
+  echo "examiner:       $EXAMINER"
+  echo "case:           $CASE_ID"
+  echo "idevicebackup2: $(idevicebackup2 --version 2>&1 | head -1)"
+  echo "ideviceinfo:    $(ideviceinfo --version 2>&1 | head -1)"
+  echo "mvt-ios:        $(mvt-ios version 2>&1 | grep -i 'version' | head -1 | sed 's/^ *//')"
+  echo "pymobiledevice3: $(have pymobiledevice3 && command -v pymobiledevice3 || echo none)"
+  echo "yara:           $(have yara && yara --version 2>&1 | head -1 || echo none)"
+  echo "clamscan:       $(have clamscan && clamscan --version 2>&1 | head -1 || echo none)"
+  echo "options:        syslog=${SYSLOG_SECONDS}s sysdiagnose=$SYSDIAGNOSE encrypt_backup=$ENCRYPT fast=$FAST offline=$OFFLINE skip_backup=$SKIP_BACKUP"
+} >"$CASE/case_info.txt"
+
+# ------------------------------------------------------------------- IOCs
+phase "indicators (IOCs)"
+if [ "$OFFLINE" -eq 0 ]; then
+  run_tee download_iocs "$CASE/logs/mvt_download_iocs.log" mvt-ios download-iocs
+else
+  log INFO "offline mode: using already-downloaded indicators"
+fi
+IOC_DIR="$(mvt_indicators_dir mvt-ios || true)"
+[ -n "$IOC_DIR" ] || IOC_DIR="${MVT_DATA_FOLDER:+$MVT_DATA_FOLDER/indicators}"
+if [ -n "$IOC_DIR" ] && [ -d "$IOC_DIR" ]; then
+  find "$IOC_DIR" -maxdepth 1 -type f -name '*.stix2' -exec cp -p {} "$CASE/iocs/" \; 2>/dev/null
+else
+  if [ -n "$IOC_DIR" ]; then
+    log WARN "MVT's indicator folder does not exist yet ($IOC_DIR); run once without --offline to download IOCs"
+  else
+    log WARN "could not locate MVT's indicator folder (IOC files not copied into the case; MVT still loads its own)"
+  fi
+fi
+declare -a IOCARGS=()
+for f in "${EXTRA_IOCS[@]}"; do
+  if [ -f "$f" ]; then cp -p "$f" "$CASE/iocs/extra/"; IOCARGS+=(-i "$f"); else log WARN "IOC file not found: $f"; fi
+done
+( cd "$CASE/iocs" && find . -type f -print0 | xargs -0 -r sha256sum ) >"$CASE/logs/ioc_files.sha256" 2>/dev/null
+log INFO "IOC files recorded: $(wc -l <"$CASE/logs/ioc_files.sha256")"
+
+# ----------------------------------------------------------- device select
+phase "device selection and pairing"
+run idevice_id_list "$CASE/device/idevice_id.txt" idevice_id -l
+mapfile -t READY < <(tr -d '\r' <"$CASE/device/idevice_id.txt" | sed '/^$/d')
+if [ -z "$UDID" ]; then
+  case ${#READY[@]} in
+    0) die "no iOS device found over USB. Unlock it, tap Trust, check cable, check usbmuxd." ;;
+    1) UDID="${READY[0]}" ;;
+    *) die "multiple devices (${READY[*]}); pass --udid" ;;
+  esac
+else
+  printf '%s\n' "${READY[@]}" | grep -qxF -- "$UDID" || die "UDID $UDID not found over USB: ${READY[*]:-none}"
+fi
+echo "device_udid:    $UDID" >>"$CASE/case_info.txt"
+export PYMOBILEDEVICE3_UDID="$UDID"
+log INFO "target device: $UDID"
+
+QUIET_FAIL=1
+if ! run pair_validate "$CASE/device/pair_validate.txt" idevicepair -u "$UDID" validate; then
+  QUIET_FAIL=0
+  log INFO "not paired yet: UNLOCK the device and tap Trust (enter passcode if asked)"
+  run pair "$CASE/device/pair.txt" idevicepair -u "$UDID" pair
+  run pair_validate2 "$CASE/device/pair_validate_after.txt" idevicepair -u "$UDID" validate \
+    || die "pairing failed; see $CASE/device/pair*.txt"
+fi
+QUIET_FAIL=0
+
+# ------------------------------------------------------- device information
+phase "device information (lockdown)"
+DV="$CASE/device"
+run ideviceinfo_txt "$DV/ideviceinfo.txt"   ideviceinfo -u "$UDID"
+run ideviceinfo_xml "$DV/ideviceinfo.xml"   ideviceinfo -u "$UDID" -x
+for dom in com.apple.disk_usage com.apple.mobile.battery com.apple.mobile.backup com.apple.mobile.iTunes \
+           com.apple.mobile.data_sync com.apple.mobile.wireless_lockdown com.apple.mobile.restriction \
+           com.apple.international com.apple.mobile.software_behavior com.apple.mobile.internal; do
+  run "ideviceinfo_domain:$dom" "$DV/domain_${dom}.txt" ideviceinfo -u "$UDID" -q "$dom"
+done
+if have idevicedate; then
+  H1=$(date -u +%s); run idevicedate "$DV/device_date.txt" idevicedate -u "$UDID"; H2=$(date -u +%s)
+  printf 'host_epoch_before=%s\nhost_epoch_after=%s\n' "$H1" "$H2" >"$DV/clock_host.txt"
+fi
+for k in ProductType ProductVersion BuildVersion DeviceName SerialNumber ModelNumber HardwareModel \
+         CPUArchitecture TimeZone ActivationState PasswordProtected BasebandVersion; do
+  v="$(grep -m1 "^$k:" "$DV/ideviceinfo.txt" 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+  [ -n "$v" ] && echo "device_$k: $v" >>"$CASE/case_info.txt"
+done
+if have idevicediagnostics; then
+  DG="$CASE/diagnostics"
+  for t in All WiFi GasGauge NAND; do
+    run "diagnostics:$t" "$DG/diagnostics_$t.txt" idevicediagnostics -u "$UDID" diagnostics "$t"
+  done
+  run ioreg       "$DG/ioreg.txt"        idevicediagnostics -u "$UDID" ioreg
+  run mobilegestalt "$DG/mobilegestalt.txt" idevicediagnostics -u "$UDID" mobilegestalt ProductVersion BuildVersion ProductType DeviceName
+fi
+
+# ----------------------------------------------------- apps and profiles
+phase "installed apps and profiles"
+AP="$CASE/apps"; PR="$CASE/profiles"
+if have ideviceinstaller; then
+  QUIET_FAIL=1
+  if run apps_all "$AP/apps_all.txt" ideviceinstaller -u "$UDID" -l -o list_all; then
+    :
+  else
+    # newer ideviceinstaller uses subcommands
+    unset 'FAILED[${#FAILED[@]}-1]' 2>/dev/null
+    run apps_all_alt "$AP/apps_all.txt" ideviceinstaller -u "$UDID" list --all
+  fi
+  run apps_all_xml "$AP/apps_all.xml" ideviceinstaller -u "$UDID" -l -o list_all -o xml
+  run apps_user    "$AP/apps_user.txt" ideviceinstaller -u "$UDID" -l -o list_user
+  run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" --list-archives
+  QUIET_FAIL=0
+fi
+have pymobiledevice3 && run apps_pmd3 "$AP/apps_pymobiledevice3.txt" pymobiledevice3 apps list
+if have ideviceprovision; then
+  run prov_list "$PR/provisioning_list.txt" ideviceprovision -u "$UDID" list
+  mkdir -p "$PR/mobileprovision"
+  run prov_dump "$PR/provisioning_dump.log" ideviceprovision -u "$UDID" dump "$PR/mobileprovision"
+fi
+have pymobiledevice3 && run cfg_profiles "$PR/config_profiles.txt" pymobiledevice3 profile list
+
+# -------------------------------------------------------------- crash reports
+phase "crash reports"
+if have idevicecrashreport; then
+  mkdir -p "$CASE/crash/idevicecrashreport"
+  run crashreport "$CASE/logs/idevicecrashreport.log" idevicecrashreport -u "$UDID" -e -k "$CASE/crash/idevicecrashreport"
+fi
+if have pymobiledevice3; then
+  mkdir -p "$CASE/crash/pymobiledevice3"
+  run crash_pmd3 "$CASE/logs/pmd3_crash_pull.log" pymobiledevice3 crash pull "$CASE/crash/pymobiledevice3"
+fi
+
+# --------------------------------------------------------------------- syslog
+if [ "$SYSLOG_SECONDS" -gt 0 ] && have idevicesyslog; then
+  phase "live syslog (${SYSLOG_SECONDS}s)"
+  OK_RC=124
+  run syslog "$CASE/syslog/syslog_live.txt" timeout "$SYSLOG_SECONDS" idevicesyslog -u "$UDID"
+  OK_RC=0
+fi
+
+# ---------------------------------------------------------------- sysdiagnose
+SD_ARCHIVE=""
+if [ "$SYSDIAGNOSE" -eq 1 ]; then
+  phase "sysdiagnose (manual trigger)"
+  log INFO "Press Power + Volume Up + Volume Down together briefly on the device, then wait (up to 15 min)."
+  run_tee sysdiagnose "$CASE/logs/pmd3_sysdiagnose.log" pymobiledevice3 crash sysdiagnose "$CASE/sysdiagnose/sysdiagnose.tar.gz" -t 900
+  SD_ARCHIVE="$(find "$CASE/sysdiagnose" -type f \( -name '*.tar.gz' -o -name '*.tgz' \) -print -quit 2>/dev/null)"
+  [ -n "$SD_ARCHIVE" ] && log INFO "sysdiagnose archive: $SD_ARCHIVE" || log WARN "no sysdiagnose archive was produced"
+fi
+
+# --------------------------------------------------------------------- backup
+BK="$CASE/backup"
+BKDIR=""
+CHECK_TARGET=""
+if [ "$SKIP_BACKUP" -eq 0 ]; then
+  phase "backup (idevicebackup2)"
+  WILL_ENCRYPT="$(ideviceinfo -u "$UDID" -q com.apple.mobile.backup -k WillEncrypt 2>/dev/null | tr -d '\r' | head -1)"
+  echo "backup_will_encrypt: ${WILL_ENCRYPT:-unknown}" >>"$CASE/case_info.txt"
+  if ! printf '%s' "$WILL_ENCRYPT" | grep -qi '^true'; then
+    DO_ENC=$ENCRYPT
+    if [ "$DO_ENC" -eq 0 ] && [ -t 0 ]; then
+      echo "Device backup is NOT encrypted. MVT docs recommend encrypted backups (more artifacts)." >&2
+      echo "Enabling encryption changes a device setting until you run: idevicebackup2 -u $UDID encryption off" >&2
+      read -r -p "Enable backup encryption now? [y/N] " ans
+      case "$ans" in y|Y|yes|YES) DO_ENC=1 ;; esac
+    fi
+    if [ "$DO_ENC" -eq 1 ]; then
+      log INFO "enabling backup encryption (enter the new password when asked; you may also need to confirm on the device)"
+      run_tty enable_encryption idevicebackup2 -i -u "$UDID" encryption on \
+        || log WARN "could not enable encryption; continuing with an unencrypted backup"
+    else
+      log WARN "proceeding with an unencrypted backup"
+    fi
+  fi
+  # Storage sanity checks (parsed from lockdown; skipped if the fields are missing)
+  CAP="$(grep -m1 '^TotalDataCapacity:' "$DV/domain_com.apple.disk_usage.txt" 2>/dev/null | awk '{print $2}')"
+  AVL="$(grep -m1 '^TotalDataAvailable:' "$DV/domain_com.apple.disk_usage.txt" 2>/dev/null | awk '{print $2}')"
+  if [[ "$CAP" =~ ^[0-9]+$ ]] && [[ "$AVL" =~ ^[0-9]+$ ]] && [ "$CAP" -gt 0 ]; then
+    HOSTFREE="$(df -PB1 "$BK" 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [[ "$HOSTFREE" =~ ^[0-9]+$ ]] && [ "$HOSTFREE" -lt $(( (CAP - AVL) * 11 / 10 )) ]; then
+      log WARN "host free space ($HOSTFREE bytes) is less than the device's used data (~$((CAP - AVL)) bytes); the backup may not fit"
+    fi
+    if [ $(( AVL * 100 / CAP )) -lt 7 ]; then
+      log WARN "device has under 7% free storage; backups can be very slow or fail in that state"
+    fi
+  fi
+  log INFO "Tips: keep the device unlocked and awake (set Auto-Lock to Never), use a direct USB port and a known-good cable, and avoid using the device during the backup."
+  STALLED=0; BACKUP_ATTEMPT=0
+  while :; do
+    BACKUP_ATTEMPT=$((BACKUP_ATTEMPT + 1))
+    if [ "$BACKUP_TOOL" = "pymobiledevice3" ]; then
+      BKCMD=(pymobiledevice3 backup2 backup --full "$BK")
+    else
+      BKCMD=(idevicebackup2)
+      [ "$BACKUP_DEBUG" -eq 1 ] && BKCMD+=(-d)
+      BKCMD+=(-u "$UDID" backup --full "$BK")
+    fi
+    log INFO "backup attempt $BACKUP_ATTEMPT: ${BKCMD[*]}"
+    backup_watched "backup_attempt_$BACKUP_ATTEMPT" "$CASE/logs/backup_attempt_$BACKUP_ATTEMPT.log" "$BK" "${BKCMD[@]}"
+    if [ "$STALLED" -eq 1 ] && [ "$IS_TTY" -eq 1 ] && [ "$BACKUP_ATTEMPT" -lt 3 ]; then
+      read -r -p "Backup stalled. Retry with debug logging? (the partial data is kept as partial_attempt_$BACKUP_ATTEMPT) [y/N] " ans
+      case "$ans" in
+        y|Y|yes|YES)
+          mv "$BK/$UDID" "$BK/partial_attempt_$BACKUP_ATTEMPT" 2>/dev/null
+          BACKUP_DEBUG=1; STALLED=0; continue ;;
+      esac
+    fi
+    break
+  done
+  BKDIR="$BK/$UDID"
+  if [ ! -f "$BKDIR/Manifest.plist" ]; then
+    # fall back to any single UDID-like subfolder containing a Manifest.plist
+    alt="$(find "$BK" -maxdepth 2 -name Manifest.plist -print -quit 2>/dev/null)"
+    [ -n "$alt" ] && BKDIR="$(dirname "$alt")"
+  fi
+  if [ "$STALLED" -eq 0 ] && [ -f "$BKDIR/Manifest.plist" ]; then
+    log INFO "backup folder: $BKDIR"
+    run backup_info "$BK/backup_info.txt" idevicebackup2 -u "$UDID" info "$BK"
+    IS_ENC="$(python3 - "$BKDIR/Manifest.plist" <<'PY' 2>/dev/null
+import plistlib, sys
+print(bool(plistlib.load(open(sys.argv[1], "rb")).get("IsEncrypted", False)))
+PY
+)"
+    echo "backup_is_encrypted: ${IS_ENC:-unknown}" >>"$CASE/case_info.txt"
+    if [ "$IS_ENC" = "True" ]; then
+      if [ -z "${MVT_IOS_BACKUP_PASSWORD:-}" ]; then
+        if [ -t 0 ]; then
+          read -r -s -p "Backup password (for mvt-ios decrypt-backup): " MVT_IOS_BACKUP_PASSWORD; echo >&2
+          export MVT_IOS_BACKUP_PASSWORD
+        else
+          log WARN "backup is encrypted and no password available (set MVT_IOS_BACKUP_PASSWORD or run interactively)"
+        fi
+      fi
+      if [ -n "${MVT_IOS_BACKUP_PASSWORD:-}" ]; then
+        DEC="$CASE/backup_decrypted"
+        run_tee decrypt_backup "$CASE/logs/mvt_decrypt_backup.log" mvt-ios decrypt-backup -d "$DEC" -H "$BKDIR"
+        [ -f "$DEC/Manifest.db" ] && CHECK_TARGET="$DEC"
+        unset MVT_IOS_BACKUP_PASSWORD
+      fi
+    else
+      CHECK_TARGET="$BKDIR"
+    fi
+  else
+    log WARN "no complete backup under $BK (failed, cancelled or stalled); MVT backup analysis skipped"
+  fi
+fi
+
+# ------------------------------------------------------------------------ MVT
+phase "MVT analysis"
+MV="$CASE/mvt"
+mvt-ios check-backup --list-modules       >"$MV/modules_backup.txt"       2>&1 </dev/null
+mvt-ios check-sysdiagnose --list-modules  >"$MV/modules_sysdiagnose.txt"  2>&1 </dev/null
+if [ -n "$CHECK_TARGET" ]; then
+  FASTARG=(); [ "$FAST" -eq 1 ] && FASTARG=(--fast)
+  run_tee mvt_check_backup "$CASE/logs/mvt_check_backup.log" \
+    mvt-ios check-backup -o "$MV/backup" -H "${FASTARG[@]}" "${IOCARGS[@]}" "$CHECK_TARGET"
+else
+  [ "$SKIP_BACKUP" -eq 1 ] || log WARN "no usable backup for MVT (encrypted without password, or backup failed)"
+fi
+if [ -n "$SD_ARCHIVE" ]; then
+  run_tee mvt_check_sysdiagnose "$CASE/logs/mvt_check_sysdiagnose.log" \
+    mvt-ios check-sysdiagnose -o "$MV/sysdiagnose" -H "${IOCARGS[@]}" "$SD_ARCHIVE"
+fi
+
+# ------------------------------------------------------------ scanning
+phase "scanning acquired material"
+SC="$CASE/scans"
+declare -a TARGETS=()
+for d in "$CASE/crash" "$CASE/profiles" "$CASE/apps"; do [ -d "$d" ] && TARGETS+=("$d"); done
+[ -n "$CHECK_TARGET" ] && TARGETS+=("$CHECK_TARGET")
+
+# 1) backup file inventory from Manifest.db (read-only) + heuristic path hits
+if [ -n "$CHECK_TARGET" ] && [ -f "$CHECK_TARGET/Manifest.db" ]; then
+  python3 - "$CHECK_TARGET/Manifest.db" "$SC/backup_manifest_inventory.csv" "$SC/backup_domain_counts.txt" <<'PY' 2>"$SC/backup_inventory.stderr"
+import csv, sqlite3, sys, collections, pathlib
+db, out, dom_out = sys.argv[1:4]
+uri = pathlib.Path(db).resolve().as_uri() + "?mode=ro"
+con = sqlite3.connect(uri, uri=True)
+counts = collections.Counter()
+with open(out, "w", newline="", encoding="utf-8") as fh:
+    w = csv.writer(fh)
+    w.writerow(["fileID", "domain", "relativePath", "flags"])
+    for row in con.execute("SELECT fileID, domain, relativePath, flags FROM Files ORDER BY domain, relativePath"):
+        w.writerow(row); counts[row[1]] += 1
+with open(dom_out, "w", encoding="utf-8") as fh:
+    for d, n in sorted(counts.items()):
+        fh.write("%7d  %s\n" % (n, d))
+PY
+  [ -s "$SC/backup_inventory.stderr" ] || rm -f "$SC/backup_inventory.stderr"
+  # heuristic only: configuration profiles, provisioning, jailbreak/sideload tooling names
+  grep -iE 'ConfigurationProfiles|ProvisioningProfiles|\.mobileconfig|cydia|sileo|zebra|substrate|libhooker|frida|trollstore|palera1n|checkra1n|unc0ver|/var/jb' \
+    "$SC/backup_manifest_inventory.csv" >"$SC/interesting_paths.txt" 2>/dev/null
+  log INFO "backup files inventoried: $(( $(wc -l <"$SC/backup_manifest_inventory.csv") - 1 )); heuristic path hits: $(wc -l <"$SC/interesting_paths.txt")"
+fi
+
+# 2) executable-like content in backup / crash / profiles
+if have file && [ "${#TARGETS[@]}" -gt 0 ]; then
+  find "${TARGETS[@]}" -type f ! -name 'Manifest.db*' -print0 2>/dev/null | xargs -0 -r -n 500 -P 4 file -- >"$SC/file_types.txt" 2>/dev/null
+  grep -E 'Mach-O|ELF|shell script|Python script|PE32|Java archive|Dalvik' "$SC/file_types.txt" >"$SC/flagged_executables.txt" 2>/dev/null
+  log INFO "executable-like files: $(wc -l <"$SC/flagged_executables.txt")"
+fi
+
+# 3) YARA (rules from --yara)
+if [ "${#YARA_RULES[@]}" -gt 0 ]; then
+  if have yara; then
+    for r in "${YARA_RULES[@]}"; do
+      name="$(basename "$r")"
+      mapfile -t RFILES < <( if [ -d "$r" ]; then find "$r" -type f \( -name '*.yar' -o -name '*.yara' \) | LC_ALL=C sort; else printf '%s\n' "$r"; fi )
+      for rf in "${RFILES[@]}"; do
+        for t in "${TARGETS[@]}"; do
+          yara -r -s "$rf" "$t" >>"$SC/yara_${name}.txt" 2>>"$SC/yara_${name}.err"
+        done
+      done
+      log INFO "yara $name: $(wc -l <"$SC/yara_${name}.txt" 2>/dev/null || echo 0) result lines"
+    done
+  else
+    log WARN "--yara given but yara is not installed"
+  fi
+fi
+
+# 4) ClamAV (run freshclam beforehand for current signatures)
+if have clamscan && [ "${#TARGETS[@]}" -gt 0 ]; then
+  clamav_scan "${TARGETS[@]}"
+fi
+
+phase "complete"
+log INFO "acquisition + analysis steps finished; finalizing case"
+exit 0

@@ -1,0 +1,209 @@
+{
+  "_comment": "Hand-extracted indicators from reports that publish no machine-readable file. Values are kept defanged exactly as printed; build_extra_iocs.py refangs them. Each report was read through two independent extractions that agreed (see SOURCES.md). Treat as untrusted static data.",
+  "sources": [
+    {
+      "id": "lookout-prospy",
+      "campaign": "Lookout ProSpy (BITTER-linked) 2026-04",
+      "tier": "nation_state",
+      "url": "https://security.lookout.com/threat-intelligence/article/bitter-hack-for-hire",
+      "published": "2026-04-08",
+      "attribution": "Lookout: most likely a hack-for-hire operation with ties to BITTER APT (T-APT-17), moderate confidence.",
+      "note": "Android only. Lookout labels the 11 hashes SHA1 in its sample table. App IDs are sample package names and can collide with unrelated apps.",
+      "sha1": [
+        "8152b06537853e90103ed956653e446453e80293",
+        "50c7cab6221b24636f0d053679b843a194d8f4a1",
+        "38174544c6d6e127bbfee0bab031c2370e0a1bec",
+        "ae60794c6f1d4893a20009437ebf96d790985a7c",
+        "02ee423f1cd1a123169ef1e4e7d40dbb2139d86b",
+        "6339add91eb118831571e30801a28a40b2c304a0",
+        "154d67f871ffa19dce1a7646d5ae4ff00c509ee4",
+        "26fa78ccf9dbe970a4bc2911592ec99db809ffe5",
+        "43f4dc193503947cb9449fe1cca8d3feb413a52d",
+        "ffaac2fdd9b6f5340d4202227b0b13e09f6ed031",
+        "579f9e5db2befccb61c833b355733c24524457ab"
+      ],
+      "domain": [
+        "sgnlapp[.]info",
+        "treasuresland[.]cc",
+        "relaxmode[.]org",
+        "track-portal[.]co",
+        "totokapp[.]info",
+        "totok-pro[.]io",
+        "regularsports[.]org",
+        "clubline[.]cc",
+        "totok-pro[.]ai-ae[.]io",
+        "totok-pro[.]ae",
+        "encryption-plug-in-signal[.]com-ae[.]net",
+        "botim-app[.]pro",
+        "join-secure-call[.]ai-ae[.]io"
+      ],
+      "url": [
+        "https://totok-pro[.]ai-ae[.]io/ca9bCVSI.php",
+        "https://totok-pro[.]ai-ae[.]io/totok-release_v1.9.13.457_signed_14_12_25.apk",
+        "https://botim-app[.]pro/botim_s_v3.9.2.apk"
+      ],
+      "app_id": [
+        "com.chatbot.botim",
+        "com.chat.connect",
+        "the.messenger.bot",
+        "al.totok.chat",
+        "org.thoghtcrime.securesms",
+        "im.thebot.mesenger",
+        "ae.totok.chat"
+      ]
+    },
+    {
+      "id": "ncsc-moonshine",
+      "campaign": "NCSC MOONSHINE advisory",
+      "tier": "nation_state",
+      "url": "https://www.ncsc.gov.uk/news/advisory-badbazaar-moonshine-technical-analysis-mitigations",
+      "pdf": "https://www.ncsc.gov.uk/sites/default/files/documents/NCSC-Advisory-BADBAZAAR-and-MOONSHINE-technical-analysis-and-mitigations.pdf",
+      "published": "2025-04-09 (page date; the page also links a 2026-07 PDF revision)",
+      "attribution": "NCSC advisory: the spyware families collect data which would almost certainly be of value to the Chinese state. MOONSHINE was reported by Citizen Lab in 2019 as targeting Tibetan groups; the advisory links its panels to UPSEC.",
+      "ip": [
+        "103.254.108[.]87:888", "43.159.192[.]7:444", "103.27.109[.]109:444", "45.119.99[.]83:444",
+        "103.254.108[.]76:444", "194.71.107[.]160:444", "103.254.108[.]108:444", "103.56.17[.]194:444",
+        "103.254.108[.]87:444", "62.72.58[.]168:444", "103.43.18[.]43:444", "77.91.123[.]208:444",
+        "46.246.98[.]229:444", "2.58.15[.]101:444", "46.246.98[.]209:444", "103.254.108[.]87:8000",
+        "103.254.108[.]87:8080", "103.254.108[.]108:9090", "103.45.66[.]123:9090", "103.45.66[.]32:8080",
+        "27.124.20[.]23:9090", "27.124.20[.]22:9090", "27.124.20[.]24:9090", "69.176.94[.]148:9090",
+        "69.176.94[.]228:9090", "103.253.40[.]137:8000", "27.124.4[.]80:8080", "27.124.4[.]81:8080",
+        "47.242.46[.]79:8080", "27.124.4[.]82:8080", "27.124.4[.]165:9090", "27.124.4[.]184:9090",
+        "27.124.4[.]178:9090", "103.15.28[.]165:8080", "69.176.94[.]226:8080", "27.124.4[.]3:8080",
+        "103.140.238[.]235:8080", "27.124.4[.]2:8080", "165.84.180[.]107:8000", "69.176.94[.]156:8000",
+        "141.98.212[.]70:9090", "5.188.33[.]50:8000", "5.188.70[.]193:8000", "69.176.94[.]140:8080",
+        "27.124.20[.]83:8000", "208.87.200[.]106:8000", "121.127.241[.]37:8000", "156.255.2[.]211:443",
+        "156.255.2[.]211:8000", "156.255.2[.]203:8000", "47.243.43[.]248:8000", "45.115.236[.]6:8080",
+        "43.251.118[.]97:8000", "185.243.43[.]138:8000", "47.245.59[.]33:8000",
+        "104.194.152[.]24:2333", "172.86.80[.]126:2333", "154.90.59[.]62:2333", "154.90.59[.]88:2333",
+        "154.90.58[.]210:2333", "154.90.59[.]225:2333", "38.60.199[.]208:2333", "38.60.199[.]254:2333",
+        "38.60.199[.]99:2333", "38.60.199[.]44:2333", "194.163.34[.]23:443", "45.32.125[.]112:10443"
+      ],
+      "domain": [
+        "vsa.ahamar[.]com",
+        "gates.chatonlineapp[.]com",
+        "www.onlineweixin[.]net",
+        "www.weetogether[.]top",
+        "www.onlinewxapp[.]net",
+        "www.unusualtransaction[.]com",
+        "m.leak-news[.]com",
+        "www.lodepot[.]com",
+        "www.online-wechat[.]com"
+      ],
+      "note": "172.67.208[.]167 (paired with gates.chatonlineapp[.]com) is a Cloudflare address and is deliberately not added as an IP indicator."
+    },
+    {
+      "id": "ncsc-badbazaar",
+      "campaign": "NCSC BADBAZAAR advisory",
+      "tier": "nation_state",
+      "url": "https://www.ncsc.gov.uk/news/advisory-badbazaar-moonshine-technical-analysis-mitigations",
+      "pdf": "https://www.ncsc.gov.uk/sites/default/files/documents/NCSC-Advisory-BADBAZAAR-and-MOONSHINE-technical-analysis-and-mitigations.pdf",
+      "published": "2025-04-09 (page date; the page also links a 2026-07 PDF revision)",
+      "attribution": "NCSC advisory: targets Uyghurs, Tibetans and Taiwanese individuals; collects data which would almost certainly be of value to the Chinese state.",
+      "ip": [
+        "65.108.192[.]173:31237", "65.108.192[.]173:31236", "65.108.192[.]173:31235", "157.90.129[.]73:31236",
+        "142.132.131[.]15:31236", "142.132.131[.]15:31235", "142.132.131[.]20:31237", "142.132.131[.]15:31237",
+        "142.132.131[.]20:31236", "142.132.131[.]20:31235", "65.108.192[.]155:31236", "65.108.192[.]155:31237",
+        "65.108.192[.]155:31235", "23.88.28[.]222:31237", "23.88.28[.]222:31235", "23.88.28[.]222:31236",
+        "212.129.21[.]168:31235", "212.129.21[.]168:31237", "212.129.21[.]168:31236",
+        "162.55.103[.]211:20122", "162.55.103[.]212:20121", "162.55.103[.]212:20122", "162.55.103[.]211:20121",
+        "162.55.103[.]211:20123", "162.55.103[.]212:20123", "212.83.162[.]152:9090", "23.88.28[.]221:20422",
+        "23.88.28[.]221:20421", "23.88.28[.]221:20423", "162.55.103[.]210:20121", "65.21.92[.]67:20121",
+        "65.21.92[.]67:20122", "23.88.28[.]220:20121", "94.130.92[.]230:20121", "88.99.150[.]246:20121",
+        "45.76.132[.]91:20121"
+      ],
+      "domain": [
+        "ntc-mobile[.]com", "microtik[.]net", "ntc-ftth[.]net", "axisupdating[.]com", "axisupdate[.]com",
+        "telegramrouter[.]org", "telegramtor[.]com", "fufijxgkg[.]com", "jindjjdtc[.]com", "tubevideoplus[.]org",
+        "thetubeplus[.]com", "tbgram[.]org", "signalplus[.]org", "pmumail[.]com",
+        "yumoftion[.]com", "fvbyavgyea[.]com", "jkiohreh[.]com", "pmstwocqn[.]com", "ofsggcccreq[.]com",
+        "verifyss[.]com", "tooenabled[.]com", "suguestions[.]com", "searching2[.]com",
+        "tryhrwserf[.]com", "tibetone[.]org", "comeflxyr[.]com", "adoptewer[.]com", "bhvghg[.]com",
+        "fgttgvh[.]com", "in7n[.]com", "o21q[.]com", "ophgfhfgt7[.]com"
+      ],
+      "url": [
+        "https://www.youtube.com/@flygram1665",
+        "https://www.youtube.com/@bradshannon334",
+        "https://www.youtube.com/@uyghurapks3096",
+        "https://www.youtube.com/@josephjoey3499"
+      ],
+      "note": "The domains come from WHOIS pivots (registrant-state values UJYJYUJ, REWR, FSDF) in the advisory, so they are linked infrastructure rather than confirmed C2. Not converted: two C2 TLS-certificate fingerprint sets (MD5/SHA-1/SHA-256, see reference_only.txt) and six registrant e-mail addresses, because MVT matches app-signing certificates, not server TLS certificates, and registrant e-mails are personal data of limited device value."
+    },
+    {
+      "id": "domaintools-btmob",
+      "campaign": "DomainTools BTMOB Chrome-update lure 2026-12 (via ThreatCluster)",
+      "tier": "rat",
+      "url": "https://dti.domaintools.com/securitysnacks/securitysnack-btmob-android-rat-targeting-spanish-speakers",
+      "published": "2026-12-11",
+      "attribution": "None stated. BTMOB is a remote access trojan sold to criminals as a service (per DomainTools via ThreatCluster).",
+      "note": "Taken from ThreatCluster cluster ae25b431 (validated indicators). ThreatCluster confidence: both IPs high; all domains medium.",
+      "ip": [
+        "195.160.221[.]203",
+        "2.59.133[.]212"
+      ],
+      "domain": [
+        "actualizar-chrome[.]app",
+        "chrome-actualizar[.]app",
+        "chrome-actualizar[.]com",
+        "chrome-browser[.]app",
+        "chrome-download[.]app",
+        "chrome-navegador[.]app",
+        "chrome-navegador[.]info",
+        "chrome-seguridad[.]com",
+        "mykurt.zapto[.]org",
+        "ratodnew.ddns[.]net",
+        "yaarsa[.]com"
+      ]
+    },
+    {
+      "id": "ncsc-appendix-b",
+      "campaign": "NCSC Appendix B package names (MOONSHINE/BADBAZAAR campaigns)",
+      "tier": "watchlist",
+      "url": "https://www.ncsc.gov.uk/news/advisory-badbazaar-moonshine-technical-analysis-mitigations",
+      "published": "2025-04-09 (page date; the page also links a 2026-07 PDF revision)",
+      "attribution": "NCSC lists these as apps used in MOONSHINE and BADBAZAAR campaigns without attributing each one, and warns that package names can be imitated and must not identify an infection on their own.",
+      "note": "Many of these are real apps whose trojanized copies reuse the real ID. Mainstream apps are left out (see the denylist in build_extra_iocs.py). Treat any hit as 'check the signing certificate', not as a finding.",
+      "app_id": [
+        "com.Apptriple.Namesofallah.Asmaulhusna", "com.apkpure.aegon", "com.adobe.reader", "psyberia.pa.full",
+        "psyberia.alpinequest.full", "psyberia.alpinequest.free", "com.alpha.applock",
+        "com.arabic.keyboard.arabic.language.keyboard.app", "bsoft.com.mp3.cutter.ringtone.video.maker.trimmer",
+        "com.ziipin.softkeyboard", "com.bigkidsapps.buddhistsongs1", "com.android2.calculator3",
+        "com.pro.app.compass", "ru.vddevelopment.ref.enugen.free", "ewlat.com.ewlatuyghur",
+        "com.netflix.Speedtest", "com.fmwhatsapp", "com.alphainventor.filemanager", "org.telegram.FlyGram",
+        "com.cl.wifipassword.share", "com.gbwhatsapp", "com.golap.hefzquran", "com.ibrahim.hijricalendar",
+        "com.camerasideas.instashot", "com.kmplayer", "com.nexstreaming.app.kinemasterfree",
+        "ringtone.maker.mp3.cutter.audio", "com.mallocprivacy.antistalkerfree",
+        "com.routemap.mapdownload.gpsrouteplanner", "com.aaa.media.recovery.androidapp", "com.nur.reader",
+        "com.nur.ime", "com.gbwhatsapp3", "com.mobisystems.mobiscanner", "pdf.pdfreader.pdfviewer.pdfeditor",
+        "com.gappstudios.autowifi3gdataswitch.san.basicpdfviewer", "com.iudesk.android.photo.editor",
+        "recover.restore.undelete.photo.video.file", "com.kvadgroup.photostudio", "org.telegram.pluspro",
+        "com.arashpayan.prayerbook", "com.speedy.vpn", "com.tos.quranuighore", "com.ewlat.qurankerim",
+        "com.restore.deleted.pictures.video", "org.thoughtcrime.securesms", "org.thoughtcrime.securesmsplus",
+        "com.soundjabber.tibetansingingbowls.candletibet.bowlschakrasound", "com.skype.raider",
+        "com.snaptube.premium", "com.snaptube.gold", "com.touchtype.swiftkey", "com.mmmoussa.iqra",
+        "org.zhifeijihj.messenger", "org.telegramfbo.messenger", "org.thunderdog.challegram", "net.rhombapp.mo",
+        "com.chorig.tibetanprayer", "free_translator.artr", "com.truecaller", "com.techshop.videocraft",
+        "us.ultrasurf.mobile.ultrasurf", "com.mykeyboard.myphotokeyboard.uyghurkeyboard",
+        "com.inverseai.video_converter", "com.naing.cutter", "downloader.video.download.free",
+        "com.bstech.slideshow.videomaker", "com.zgz.supervideo", "com.prime.story.android",
+        "com.quvideo.vivavideo.lite", "com.quvideo.xiaoying.pro", "com.alhiwar",
+        "com.media.bestrecorder.audiorecorder", "com.rebelvox.voxer", "com.graph.weather.forecast.channel",
+        "com.whatsapp", "com.WhatsApp3Plus", "com.WhatsApp2Plus", "gogolook.callgogolook2",
+        "com.example.dat.a8andoserverx", "com.windyty.android", "com.transferwise.android", "com.yowhatsapp",
+        "dentex.youtube.downloader", "im.zom.messenger", "com.guidedways.iQuran", "com.ewlat.eserler",
+        "com.c9.utilim", "com.yelken.izchi", "com.uygur.apkstore", "com.c9.uyghurquran", "com.maher4web.quran",
+        "com.my.newproject5", "ru.omdevelopment.ref.quranuyghur.free", "com.kuhiqap.lughitim",
+        "com.guanyincitta.chant", "com.dacd.dictionary", "com.example.astronomicalcalendarapp",
+        "com.tibetan.translate"
+      ]
+    }
+  ],
+  "reference_only": {
+    "ncsc_badbazaar_c2_tls_certificates": [
+      {"md5": "ee6e0fc26e94e5b2e52d57ac035b36ff", "sha1": "10f8806c72bf5d56efa41c430e8692d55dd49674", "sha256": "1e72d5a908c6fcb4b59b65973ec8d4cf4c57b31e2b4973e72b8b85b4a6a0b9f7"},
+      {"md5": "46923e10db90bde295960851245f199a", "sha1": "87a3d3f9bb6c78a5e71cfdf9975ca6a083dd5ebc", "sha256": "72e321bca1437eaf4a40b677cae5e09c5971fc3b972b11494712e62db3db1baa"}
+    ],
+    "ncsc_badbazaar_certificate_subject": "CN=WIN-50QO3EIRQVP",
+    "ncsc_badbazaar_registrant_emails": "six WHOIS registrant e-mail addresses are listed in the NCSC advisory; not reproduced here"
+  }
+}

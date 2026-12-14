@@ -1,0 +1,62 @@
+# Sources, provenance and gaps
+
+Built 2026-12-13 by `build_extra_iocs.py`. Everything fetched was treated as untrusted text: parsed, never executed.
+
+## What is in each file
+
+| File | Contents | Indicators |
+|---|---|---|
+| `nation_state_spyware.stix2` | Zimperium DoNot, Lazarus, Coruna/DarkSword folders; Lookout ProSpy; NCSC MOONSHINE and BADBAZAAR | 437 |
+| `rat_trojan_stealer.stix2` | Zimperium RAT, spyware and stealer folders; DomainTools BTMOB lure via ThreatCluster | 7,416 |
+| `banking_fraud_phishing.stix2` | Zimperium banking, fraud, phishing, adware folders | 7,075 |
+| `optional/watchlist_package_names.stix2` | NCSC Appendix B package names (many are also real apps) | 73 |
+| `optional/bulk_otp_stealer.stix2` | Zimperium OTP-Stealer sample hashes (SHA-256 only); not committed (about 49 MiB), rebuild with the script | 106,025 |
+
+The grouping into three files is mine, by folder name. It is not Zimperium's or anyone else's classification.
+Attribution wording comes from each source and was not independently verified.
+
+## Sources
+
+| Source | Version read | How it was read |
+|---|---|---|
+| Zimperium/IOC (GitHub) | commit 1a6d751a5f66e7251a0b9b34d1bfa8f70c231771, committed 2026-11-30 | `git clone`, parsed CSV/TXT files |
+| Lookout, BITTER hack-for-hire (ProSpy) | page dated 2026-04-08 | web fetch, two independent extractions, plus a third check of four strings |
+| NCSC advisory, BADBAZAAR and MOONSHINE | PDF linked from the advisory page | web fetch, two independent extractions; indicator lists compared by code and identical |
+| ThreatCluster cluster ae25b431 (DomainTools BTMOB) | 2026-12-11 | ThreatCluster API, validated indicators |
+| MVT indicator index (20 files) | fetched 2026-12-13 | used only to skip values MVT already has |
+
+URLs: github.com/Zimperium/IOC, security.lookout.com/threat-intelligence/article/bitter-hack-for-hire,
+www.ncsc.gov.uk/news/advisory-badbazaar-moonshine-technical-analysis-mitigations,
+dti.domaintools.com/securitysnacks/securitysnack-btmob-android-rat-targeting-spanish-speakers.
+
+## Checks that were run
+
+- MVT 2026.11.30 parser loaded all five files; indicator counts match the files exactly.
+- All files parse as STIX 2.1 with the `stix2` library (bulk file: first 2,000 objects).
+- 25 match tests against MVT's real matching code. 15 must match: domains (plain, `www.`, subdomain), exact URLs, IP with and without port, SHA-1 (any case), SHA-256, app ids. 10 must not match: google.com, a GitHub repo, another YouTube channel, a Dropbox page, workers.dev, the WhatsApp and Signal ids, a Cloudflare IP, a private IP, a random hash. All 25 passed.
+- The script's new MD5/SHA-1 matching code was run on a test case: a SHA-1 row and an MD5 row hit; a clean row and a row with the hash only in the package-name column did not.
+- ThreatCluster lookup of 25 values (the 11 Lookout hashes, the 8 Lookout C2 domains, botim-app.pro, 5 DoNot domains): none seen. That means ThreatCluster tracks no report naming them. It neither confirms nor contradicts them.
+- Load time on the sandbox: each default file up to 1.3 s; the bulk file 44.5 s, and it loads as a single "Default collection" (no per-campaign names). I left out the per-indicator relationship objects there because MVT's loader scans all relationships once per indicator; I did not time that variant.
+
+## What was left out, and why
+
+- Private addresses: `10.104.41.250` and `10.154.232.250` in Zimperium's ArticRAT list.
+- Cloudflare address `172.67.208.167` from the NCSC list (shared by unrelated sites).
+- Three Dropbox download URLs (ClayRat v3). They contain `=`, which MVT's pattern parser cannot load, and the host is shared.
+- Zimperium Konfety `mimicked-packages.csv`: these are the real apps that Konfety copies.
+- Zimperium CorunaDarkSword `native_module_inventory.csv` (no indicators), and `cert_subject` / `uri_path` rows of `network_indicators.csv`.
+- Zimperium `.md` and `.json` files (descriptions and code markers, not matchable by MVT).
+- 26 mainstream app ids from NCSC Appendix B (for example WhatsApp, Signal, Truecaller, Adobe Reader).
+- NCSC C2 TLS certificate fingerprints: see `reference_only.txt`. The six WHOIS registrant e-mail addresses the advisory lists are not reproduced here.
+- Shared hosts (GitHub, Dropbox, workers.dev and similar) are never added as a bare domain indicator.
+- Values that were already in MVT's index (76 BTMOB values) were skipped.
+
+## Gaps, stated plainly
+
+- The Citizen Lab report on the Paragon infection of a Thai opposition leader (December 2026) is not covered. The page I could open was an older 2022 Pegasus report. ThreatCluster holds no indicators for that cluster.
+- The NCSC PDF's narrative sections (pages 8-19) name more domains and IPs, including Trend Micro's Dark Nimbus C2s. I did not extract them.
+- The Lookout page's "Spearphishing and Malware Delivery Infrastructure" table did not load, so it is not covered.
+- ThreatCluster's free key searches only the last 7 days. Searches for BADBAZAAR, MOONSHINE, ProSpy and BITTER returned nothing for that window.
+- Zimperium attribution (DoNot, Lazarus) is theirs. I did not verify it.
+- Hash types: Lookout's hashes are SHA-1. MVT's package check uses SHA-256 only, so SHA-1 and MD5 values match through `files.json` (androidqf) and through the script's own APK hash table, not through MVT's package check.
+- No run on a real device. Nothing here has been matched against Joe's phone data.
