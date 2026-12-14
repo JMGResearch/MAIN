@@ -59,4 +59,3 @@ dti.domaintools.com/securitysnacks/securitysnack-btmob-android-rat-targeting-spa
 - ThreatCluster's free key searches only the last 7 days. Searches for BADBAZAAR, MOONSHINE, ProSpy and BITTER returned nothing for that window.
 - Zimperium attribution (DoNot, Lazarus) is theirs. I did not verify it.
 - Hash types: Lookout's hashes are SHA-1. MVT's package check uses SHA-256 only, so SHA-1 and MD5 values match through `files.json` (androidqf) and through the script's own APK hash table, not through MVT's package check.
-- No run on a real device. Nothing here has been matched against Joe's phone data.
