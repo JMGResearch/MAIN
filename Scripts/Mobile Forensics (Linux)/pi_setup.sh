@@ -127,6 +127,9 @@ step_zram() {
   if [ ! -x "$ZRAMSWAP_BIN" ]; then
     warn "zram-tools is not installed; skipping zram"; FAILED+=("zram swap (zram-tools missing)"); return 0
   fi
+  if swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram'; then
+    log "zram swap is already active; leaving it as it is"; DONE+=("zram swap (already active)"); return 0
+  fi
   if [ -f "$ZRAM_CONF" ] && [ ! -f "$ZRAM_CONF.orig" ]; then run_priv cp -p "$ZRAM_CONF" "$ZRAM_CONF.orig"; fi
   log "  -> writing $ZRAM_CONF"
   if printf '# managed by pi_setup.sh\nALGO=lz4\nPERCENT=100\nPRIORITY=100\n' | run_priv tee "$ZRAM_CONF" >/dev/null \

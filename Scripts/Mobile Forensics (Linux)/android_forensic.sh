@@ -26,7 +26,7 @@ SCRIPT_VERSION="1.0.0"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
-EXAMINER="${USER:-unknown}"
+EXAMINER="${SUDO_USER:-${USER:-unknown}}"
 SERIAL=""
 OUTROOT="$PWD/cases"
 APK_MODE="all"            # all | 3p | none

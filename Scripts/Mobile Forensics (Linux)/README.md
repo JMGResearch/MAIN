@@ -113,7 +113,7 @@ MVT removed `check-adb`, so there is no live-device MVT check; analysis goes thr
     --ioc-dir DIR       Load every *.stix2 directly inside DIR as extra IOCs (repeatable; sub-folders are ignored)
 -y, --yara PATH         YARA rules file or directory (repeatable)
     --syslog-seconds N  Live syslog capture length (default 60, 0 = skip)
-    --sysdiagnose       Capture a sysdiagnose (you trigger it on the device) and check it with MVT
+    --sysdiagnose       Capture a sysdiagnose (you trigger it on the device) and pass it to MVT's check-sysdiagnose (MVT 2026.11.30 only records device details there; review the archive by hand)
     --encrypt-backup    Enable backup encryption first if it is off (changes a device setting)
     --skip-backup       Skip the backup and MVT backup analysis
     --fast              mvt-ios check-backup --fast

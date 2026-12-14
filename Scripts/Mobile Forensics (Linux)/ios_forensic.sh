@@ -15,7 +15,9 @@
 # reachable data is: lockdown/device info, installed apps, provisioning and
 # configuration profiles, crash reports, live syslog, diagnostics, an iTunes-
 # style backup (best encrypted), and a sysdiagnose you trigger by hand. MVT
-# analyses the backup (check-backup) and sysdiagnose (check-sysdiagnose).
+# analyses the backup (check-backup). The sysdiagnose is kept and passed to
+# check-sysdiagnose, which in MVT 2026.11.30 only records device details (no
+# indicator matching); review the archive by hand.
 # Full-filesystem dumps (mvt-ios check-fs) need a separate acquisition method.
 #
 # Requires Linux with GNU coreutils/findutils/grep (find -print0, stat, xargs -P).
@@ -31,7 +33,7 @@ SCRIPT_VERSION="1.0.0"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
-EXAMINER="${USER:-unknown}"
+EXAMINER="${SUDO_USER:-${USER:-unknown}}"
 UDID=""
 OUTROOT="$PWD/cases"
 SYSLOG_SECONDS=60
@@ -69,7 +71,8 @@ Usage: ios_forensic.sh [options]
       --syslog-seconds N  Live syslog capture length (default 60, 0 = skip)
       --sysdiagnose       Capture a sysdiagnose via pymobiledevice3 (you trigger it
                           on the device: Power + Vol Up + Vol Down briefly) and
-                          run mvt-ios check-sysdiagnose on it
+                          run mvt-ios check-sysdiagnose on it (MVT 2026.11.30 only
+                          records device details there; no indicator matching)
       --encrypt-backup    If the device backup is not encrypted, enable backup
                           encryption (interactive password) before backing up.
                           This changes a device setting until turned off again:
@@ -880,8 +883,9 @@ fi
 # ------------------------------------------------------------------------ MVT
 phase "MVT analysis"
 MV="$CASE/mvt"
-mvt-ios check-backup --list-modules       >"$MV/modules_backup.txt"       2>&1 </dev/null
-mvt-ios check-sysdiagnose --list-modules  >"$MV/modules_sysdiagnose.txt"  2>&1 </dev/null
+# --list-modules still requires an existing path argument in MVT 2026.11.30; "$MV" only has to exist.
+mvt-ios check-backup --list-modules "$MV"      >"$MV/modules_backup.txt"       2>&1 </dev/null
+mvt-ios check-sysdiagnose --list-modules "$MV" >"$MV/modules_sysdiagnose.txt"  2>&1 </dev/null
 if [ -n "$CHECK_TARGET" ]; then
   FASTARG=(); [ "$FAST" -eq 1 ] && FASTARG=(--fast)
   run_tee mvt_check_backup "$CASE/logs/mvt_check_backup.log" \
@@ -892,6 +896,7 @@ fi
 if [ -n "$SD_ARCHIVE" ]; then
   run_tee mvt_check_sysdiagnose "$CASE/logs/mvt_check_sysdiagnose.log" \
     mvt-ios check-sysdiagnose -o "$MV/sysdiagnose" -H "${IOCARGS[@]}" "$SD_ARCHIVE"
+  log INFO "check-sysdiagnose ran only the modules listed in mvt/modules_sysdiagnose.txt; review $SD_ARCHIVE by hand"
 fi
 
 # ------------------------------------------------------------ scanning
@@ -927,7 +932,8 @@ fi
 
 # 2) executable-like content in backup / crash / profiles
 if have file && [ "${#TARGETS[@]}" -gt 0 ]; then
-  find "${TARGETS[@]}" -type f ! -name 'Manifest.db*' -print0 2>/dev/null | xargs -0 -r -n 500 -P 4 file -- >"$SC/file_types.txt" 2>/dev/null
+  # one process at a time: parallel file(1) runs writing to one file splice each other's lines
+  find "${TARGETS[@]}" -type f ! -name 'Manifest.db*' -print0 2>/dev/null | xargs -0 -r -n 500 file -- >"$SC/file_types.txt" 2>/dev/null
   grep -E 'Mach-O|ELF|shell script|Python script|PE32|Java archive|Dalvik' "$SC/file_types.txt" >"$SC/flagged_executables.txt" 2>/dev/null
   log INFO "executable-like files: $(wc -l <"$SC/flagged_executables.txt")"
 fi
