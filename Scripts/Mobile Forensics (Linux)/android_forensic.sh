@@ -407,7 +407,20 @@ expand_path() {
 ensure_dir() {
   local d="$1" new="$1" parent
   if [ -e "$d" ]; then
-    [ -d "$d" ] && [ -w "$d" ] && return 0
+    if [ -d "$d" ] && [ -w "$d" ]; then
+      # Under sudo, a folder inside the invoking user's home that root owns (left by an
+      # earlier sudo run) would lock that user out of their own case folders: hand it over.
+      if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_UID:-}" ] && [ -n "$INVOKER_HOME" ]; then
+        case "$d" in
+          "$INVOKER_HOME"/*)
+            if [ "$(stat -c %u "$d")" = "0" ]; then
+              chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$d" 2>/dev/null \
+                && echo "Note: $d was owned by root; its owner is now $SUDO_USER so you can open your case folders." >&2
+            fi ;;
+        esac
+      fi
+      return 0
+    fi
     echo "Not a writable directory: $d" >&2; return 1
   fi
   parent="$(dirname "$new")"
