@@ -5,7 +5,7 @@ mvt index:   MVT indicators folder  (values already there are skipped)
 note:        optional/bulk_otp_stealer.stix2 is counted below but is not committed; run build_extra_iocs.py to generate it.
 
 OUTPUT FILES (indicators by kind)
-  nation_state_spyware.stix2         total=    445  app_id=7  domain=228  ip=84  sha1=11  sha256=108  url=7
+  nation_state_spyware.stix2         total=    448  app_id=7  domain=228  file_path=1  ip=84  sha1=11  sha256=110  url=7
   rat_trojan_stealer.stix2           total=   7416  app_id=9  domain=305  ip=46  md5=3980  sha256=3002  url=74
   banking_fraud_phishing.stix2       total=   7075  domain=1375  ip=158  md5=971  sha256=4549  url=22
   optional/watchlist_package_names.stix2 total=     73  app_id=73
@@ -13,6 +13,7 @@ OUTPUT FILES (indicators by kind)
 
 PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of another set here)
   DomainTools BTMOB Chrome-update lure 2026-12 (via ThreatCluster) added=    12  mvt_dup=    0  dup_here=    1
+  Google GTIG Intellexa zero-day exploits 2025-12                added=     3  mvt_dup=    0  dup_here=    0
   Lookout ProSpy (BITTER-linked) 2026-04                         added=    34  mvt_dup=    0  dup_here=    3
   NCSC Appendix B package names (MOONSHINE/BADBAZAAR campaigns)  added=    73  mvt_dup=    0  dup_here=    0
   NCSC BADBAZAAR advisory                                        added=    53  mvt_dup=    0  dup_here=   19

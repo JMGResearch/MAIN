@@ -144,7 +144,7 @@ sudo ./android_forensic.sh --ioc-dir extra_iocs -i extra_iocs/optional/watchlist
 
 | File | Contents | Indicators |
 |---|---|---|
-| `nation_state_spyware.stix2` | DoNot, Lazarus, Coruna/DarkSword (Zimperium), ProSpy (Lookout), MOONSHINE and BADBAZAAR (NCSC), Intellexa Iraq (Recorded Future) | 445 |
+| `nation_state_spyware.stix2` | DoNot, Lazarus, Coruna/DarkSword (Zimperium), ProSpy (Lookout), MOONSHINE and BADBAZAAR (NCSC), Intellexa Iraq (Recorded Future), Intellexa (Google GTIG) | 448 |
 | `rat_trojan_stealer.stix2` | RATs, spyware and stealers (Zimperium), BTMOB lure (DomainTools) | 7,416 |
 | `banking_fraud_phishing.stix2` | banking, fraud, phishing, adware (Zimperium) | 7,075 |
 | `optional/watchlist_package_names.stix2` | NCSC Appendix B package names; many are also real apps | 73 |

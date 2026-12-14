@@ -207,6 +207,20 @@
       "note": "Transcribed through a web-fetch tool that summarizes the PDF. Two extractions agreed, including per-value character counts. Not read from the raw PDF by a person: verify against Appendix A. The appendix states no reuse terms and the report's terms were not checked.",
       "domain": ["badinigroup[.]com", "birura[.]com", "gardalul[.]com", "keep-badinigroups[.]com"],
       "ip": ["5[.]253[.]43[.]92", "38[.]180[.]54[.]77", "45[.]86[.]231[.]8", "89[.]150[.]57[.]85"]
+    },
+    {
+      "id": "google-gtig-intellexa",
+      "campaign": "Google GTIG Intellexa zero-day exploits 2025-12",
+      "tier": "nation_state",
+      "url": "https://cloud.google.com/blog/topics/threat-intelligence/intellexa-zero-day-exploits-continue",
+      "published": "2025-12-03 (displayed date; page metadata says 2025-12-04)",
+      "attribution": "Google Threat Intelligence Group, 'Sanctioned but Still Spying: Intellexa's Prolific Zero-Day Exploits Continue'. The two hashes are listed under File Indicators and the report does not say what they are. /tmp/helper.sock is the helper module's Unix socket from the report text.",
+      "note": "Transcribed through a web-fetch tool that summarizes the page; two extractions agreed (hash groups compared). Not read from the raw page by a person: verify against the report. Full IOCs are in a Google Threat Intelligence collection on VirusTotal for registered users and are not included here. The report's other paths are already in MVT's Predator file or are not matchable. Whether MVT matches a /tmp path against an iOS backup is not confirmed.",
+      "sha256": [
+        "85d8f504cadb55851a393a13a026f1833ed6db32cb07882415e029e709ae0750",
+        "e3314bcd085bd547d9b977351ab72a8b83093c47a73eb5502db4b98e0db42cac"
+      ],
+      "file_path": ["/tmp/helper.sock"]
     }
   ],
   "reference_only": {
