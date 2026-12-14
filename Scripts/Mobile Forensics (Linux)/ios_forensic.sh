@@ -47,6 +47,7 @@ BACKUP_TOOL="idevicebackup2"
 BACKUP_DEBUG=0
 STALL_TIMEOUT=900
 STALLED=0
+DROPPED=0
 OFFLINE=0
 ARCHIVE=0
 LOCK=1
@@ -314,11 +315,12 @@ run_tty() {
   return "$rc"
 }
 
-# stall_diag N BDIR LOGFILE : snapshot written when a backup stops making progress.
+# stall_diag N BDIR LOGFILE [HEADLINE] : snapshot written when a backup stops making progress
+# or the phone drops off USB.
 stall_diag() {
   local f="$BK/stall_diag_$1.txt"
   {
-    echo "stall detected: $(ts)  (backup folder size unchanged for ${STALL_TIMEOUT}s)"
+    echo "${4:-stall detected: $(ts)  (backup folder size unchanged for ${STALL_TIMEOUT}s)}"
     echo; echo "== host free space";            df -h "$BK" 2>&1
     echo; echo "== backup folder size (bytes)"; du -sb "$2" 2>&1
     echo; echo "== 25 most recently written files (the path shows where it stopped)"
@@ -330,9 +332,20 @@ stall_diag() {
     idevicepair -u "$UDID" validate 2>&1
     ideviceinfo -u "$UDID" -k ProductVersion 2>&1
     echo; echo "== usbmuxd";                    pgrep -a usbmuxd 2>&1
-    echo; echo "== kernel log tail (USB resets / disconnects)"; dmesg 2>&1 | tail -n 60
+    echo; echo "== kernel log tail (USB resets / disconnects)"; { dmesg -T 2>/dev/null || dmesg 2>&1; } | tail -n 60
   } >"$f" 2>&1
   log WARN "stall diagnostics written: ${f#"$CASE"/}"
+}
+
+# wait_for_device SECONDS : poll until the target UDID is listed on USB again.
+wait_for_device() {
+  local limit="$1" waited=0 ids
+  while [ "$waited" -lt "$limit" ]; do
+    ids="$(timeout 8 idevice_id -l 2>/dev/null | tr -d '\r')"
+    case $'\n'"$ids"$'\n' in *$'\n'"$UDID"$'\n'*) return 0 ;; esac
+    sleep 5; waited=$((waited + 5))
+  done
+  return 1
 }
 
 # backup_watched LABEL LOGFILE BDIR CMD... : run a backup in the background and
@@ -340,10 +353,10 @@ stall_diag() {
 # it is treated as stalled: diagnostics are saved and (after asking, if
 # interactive) the process is stopped. Sets STALLED=1 in that case.
 backup_watched() {
-  local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now n=0 ans
+  local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now n=0 ans gone=0 ids
   local t0 prev_size="" prev_t human rate pct el filebar
   shift 3
-  start=$(ts); STALLED=0
+  start=$(ts); STALLED=0; DROPPED=0
   mkdir -p "$(dirname "$out")"
   PYTHONUNBUFFERED=1 "$@" >"$out" 2>&1 </dev/null &
   pid=$!
@@ -369,6 +382,19 @@ backup_watched() {
     filebar="$(tail -c 400 "$out" 2>/dev/null | tr '\r' '\n' | grep -o '[0-9]\+% ([^)]*)' | tail -n 1)"
     printf '\r%02d:%02d:%02d | %s in backup | %s MiB/s | overall %s | current file %s        ' \
       "$((el / 3600))" "$((el % 3600 / 60))" "$((el % 60))" "$human" "$rate" "${pct:--}" "${filebar:--}" >&2
+    # The backup tool does not notice when the phone drops off USB; it just hangs. If the
+    # phone is not listed for 3 checks in a row (about 30 s), stop and save diagnostics.
+    ids="$(timeout 8 idevice_id -l 2>/dev/null | tr -d '\r')"
+    case $'\n'"$ids"$'\n' in *$'\n'"$UDID"$'\n'*) gone=0 ;; *) gone=$((gone + 1)) ;; esac
+    if [ "$gone" -ge 3 ]; then
+      n=$((n + 1)); echo >&2
+      DROPPED=1; STALLED=1
+      log WARN "the phone has not been listed on USB for about 30 s (it dropped off the bus); stopping the backup"
+      stall_diag "$n" "$bdir" "$out" "phone dropped off USB, detected: $(ts)"
+      kill -TERM "$pid" 2>/dev/null; sleep 3
+      kill -KILL "$pid" 2>/dev/null
+      break
+    fi
     if [ "$size" != "$last" ]; then last="$size"; changed=$now; fi
     if [ "$STALL_TIMEOUT" -gt 0 ] && [ $((now - changed)) -ge "$STALL_TIMEOUT" ]; then
       n=$((n + 1)); echo >&2
@@ -387,7 +413,7 @@ backup_watched() {
   done
   echo >&2
   wait "$pid" 2>/dev/null; rc=$?
-  [ "$STALLED" -eq 0 ] || rc=124
+  if [ "$DROPPED" -eq 1 ]; then rc=125; elif [ "$STALLED" -eq 1 ]; then rc=124; fi
   printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
   if [ "$rc" -ne 0 ]; then FAILED+=("$label (rc=$rc)"); log WARN "$label failed (rc=$rc)"; fi
   return "$rc"
@@ -862,7 +888,18 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
     log INFO "backup attempt $BACKUP_ATTEMPT: ${BKCMD[*]}"
     backup_watched "backup_attempt_$BACKUP_ATTEMPT" "$CASE/logs/backup_attempt_$BACKUP_ATTEMPT.log" "$BK" "${BKCMD[@]}"
     if [ "$STALLED" -eq 1 ] && [ "$IS_TTY" -eq 1 ] && [ "$BACKUP_ATTEMPT" -lt 3 ]; then
-      read -r -p "Backup stalled. Retry with debug logging? (the partial data is kept as partial_attempt_$BACKUP_ATTEMPT) [y/N] " ans
+      if [ "$DROPPED" -eq 1 ]; then
+        log WARN "waiting up to 3 minutes for the phone to be listed on USB again"
+        if wait_for_device 180; then
+          log INFO "the phone is listed again"
+          idevicepair -u "$UDID" validate >/dev/null 2>&1 || log WARN "the phone is back but not validated as paired; unlock it and tap Trust if asked"
+          read -r -p "The phone dropped off USB during the backup. Retry? It starts over; the partial data is kept as partial_attempt_$BACKUP_ATTEMPT [y/N] " ans
+        else
+          log WARN "the phone did not come back; not retrying"; ans=n
+        fi
+      else
+        read -r -p "Backup stalled. Retry with debug logging? (the partial data is kept as partial_attempt_$BACKUP_ATTEMPT) [y/N] " ans
+      fi
       case "$ans" in
         y|Y|yes|YES)
           mv "$BK/$UDID" "$BK/partial_attempt_$BACKUP_ATTEMPT" 2>/dev/null
