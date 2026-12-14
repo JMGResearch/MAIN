@@ -190,7 +190,11 @@ run() {
   local label="$1" out="$2" start rc; shift 2
   mkdir -p "$(dirname "$out")"
   start=$(ts)
-  "$@" >"$out" 2>"$out.stderr" </dev/null
+  # Started in the background and waited on: bash runs a trap only after a foreground
+  # command ends, so a hung tool (for example one stuck on a dead USB link) would make
+  # Ctrl-C do nothing. "wait" is interrupted by the signal and the trap kills the tool.
+  "$@" >"$out" 2>"$out.stderr" </dev/null &
+  wait "$!"
   rc=$?
   [ -s "$out.stderr" ] || rm -f "$out.stderr"
   printf '%s\t%s\trc=%s\t%s\t%s\n' "$start" "$(ts)" "$rc" "$label" "$(printf '%q ' "$@")" >>"$CMDLOG"
@@ -676,8 +680,21 @@ finalize() {
   echo "manifest sha256: $(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" >&2
   echo "findings:        $CASE/FINDINGS.txt" >&2
 }
+# reap_children : stop every background job this script started (and their children)
+# after Ctrl-C or SIGTERM. Only processes started here are touched.
+reap_children() {
+  local p k all=""
+  for p in $(jobs -p 2>/dev/null); do
+    all="$all $p $(pgrep -P "$p" 2>/dev/null | tr '\n' ' ')"
+  done
+  [ -n "${all// /}" ] || return 0
+  for p in $all; do kill -TERM "$p" 2>/dev/null; done
+  sleep 2
+  for k in $all; do kill -0 "$k" 2>/dev/null && kill -KILL "$k" 2>/dev/null; done
+  return 0
+}
 trap finalize EXIT
-trap 'log WARN "signal received, finalizing"; exit 130' INT TERM
+trap 'log WARN "signal received, stopping running tools and finalizing"; reap_children; exit 130' INT TERM
 
 # --------------------------------------------------------------- preflight
 phase "preflight"
@@ -823,7 +840,7 @@ fi
 if [ "$SYSLOG_SECONDS" -gt 0 ] && have idevicesyslog; then
   phase "live syslog (${SYSLOG_SECONDS}s)"
   OK_RC=124
-  run syslog "$CASE/syslog/syslog_live.txt" timeout "$SYSLOG_SECONDS" idevicesyslog -u "$UDID"
+  run syslog "$CASE/syslog/syslog_live.txt" timeout -k 5 "$SYSLOG_SECONDS" idevicesyslog -u "$UDID"
   OK_RC=0
 fi
 
