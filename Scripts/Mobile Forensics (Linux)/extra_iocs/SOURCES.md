@@ -1,12 +1,12 @@
 # Sources, provenance and gaps
 
-Built 2026-12-13 by `build_extra_iocs.py`. Everything fetched was treated as untrusted text: parsed, never executed.
+Built 2026-12-13 by `build_extra_iocs.py`. The Recorded Future entries were added on 2026-12-14 with the same fixed build timestamp, so the diff shows only the added indicators. Everything fetched was treated as untrusted text: parsed, never executed.
 
 ## What is in each file
 
 | File | Contents | Indicators |
 |---|---|---|
-| `nation_state_spyware.stix2` | Zimperium DoNot, Lazarus, Coruna/DarkSword folders; Lookout ProSpy; NCSC MOONSHINE and BADBAZAAR | 437 |
+| `nation_state_spyware.stix2` | Zimperium DoNot, Lazarus, Coruna/DarkSword folders; Lookout ProSpy; NCSC MOONSHINE and BADBAZAAR; Recorded Future Intellexa Iraq (4 domains, 4 IPs) | 445 |
 | `rat_trojan_stealer.stix2` | Zimperium RAT, spyware and stealer folders; DomainTools BTMOB lure via ThreatCluster | 7,416 |
 | `banking_fraud_phishing.stix2` | Zimperium banking, fraud, phishing, adware folders | 7,075 |
 | `optional/watchlist_package_names.stix2` | NCSC Appendix B package names (many are also real apps) | 73 |
@@ -22,16 +22,19 @@ Attribution wording comes from each source and was not independently verified.
 | Zimperium/IOC (GitHub) | commit 1a6d751a5f66e7251a0b9b34d1bfa8f70c231771, committed 2026-11-30 | `git clone`, parsed CSV/TXT files |
 | Lookout, BITTER hack-for-hire (ProSpy) | page dated 2026-04-08 | web fetch, two independent extractions, plus a third check of four strings |
 | NCSC advisory, BADBAZAAR and MOONSHINE | PDF linked from the advisory page | web fetch, two independent extractions; indicator lists compared by code and identical |
+| Recorded Future Insikt report CTA-2025-1203, Appendix A (Intellexa) | published 2025-12-03, update noted 2026-02-20 | web fetch, two extractions that agreed including per-value character counts; the web-fetch tool summarizes the PDF, so the values were not read from the raw PDF by a person and should be checked against Appendix A |
 | ThreatCluster cluster ae25b431 (DomainTools BTMOB) | 2026-12-11 | ThreatCluster API, validated indicators |
 | MVT indicator index (20 files) | fetched 2026-12-13 | used only to skip values MVT already has |
 
 URLs: github.com/Zimperium/IOC, security.lookout.com/threat-intelligence/article/bitter-hack-for-hire,
 www.ncsc.gov.uk/news/advisory-badbazaar-moonshine-technical-analysis-mitigations,
-dti.domaintools.com/securitysnacks/securitysnack-btmob-android-rat-targeting-spanish-speakers.
+dti.domaintools.com/securitysnacks/securitysnack-btmob-android-rat-targeting-spanish-speakers,
+assets.recordedfuture.com/insikt-report-pdfs/2025/cta-2025-1203.pdf.
 
 ## Checks that were run
 
 - MVT 2026.11.30 parser loaded all five files; indicator counts match the files exactly.
+- Adding the Recorded Future source: rebuilding with the unchanged sources reproduced all three default files byte for byte. After adding it, only `nation_state_spyware.stix2` changed (437 to 445: 4 domains, 4 IPs). MVT's parser loaded the new file and `badinigroup.com` matched through MVT's own domain check. None of the 8 values is in MVT's index (20 files) or in the other extra files.
 - All files parse as STIX 2.1 with the `stix2` library (bulk file: first 2,000 objects).
 - 25 match tests against MVT's real matching code. 15 must match: domains (plain, `www.`, subdomain), exact URLs, IP with and without port, SHA-1 (any case), SHA-256, app ids. 10 must not match: google.com, a GitHub repo, another YouTube channel, a Dropbox page, workers.dev, the WhatsApp and Signal ids, a Cloudflare IP, a private IP, a random hash. All 25 passed.
 - The script's new MD5/SHA-1 matching code was run on a test case: a SHA-1 row and an MD5 row hit; a clean row and a row with the hash only in the package-name column did not.

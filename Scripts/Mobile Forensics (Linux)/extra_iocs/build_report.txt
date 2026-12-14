@@ -5,7 +5,7 @@ mvt index:   MVT indicators folder  (values already there are skipped)
 note:        optional/bulk_otp_stealer.stix2 is counted below but is not committed; run build_extra_iocs.py to generate it.
 
 OUTPUT FILES (indicators by kind)
-  nation_state_spyware.stix2         total=    437  app_id=7  domain=224  ip=80  sha1=11  sha256=108  url=7
+  nation_state_spyware.stix2         total=    445  app_id=7  domain=228  ip=84  sha1=11  sha256=108  url=7
   rat_trojan_stealer.stix2           total=   7416  app_id=9  domain=305  ip=46  md5=3980  sha256=3002  url=74
   banking_fraud_phishing.stix2       total=   7075  domain=1375  ip=158  md5=971  sha256=4549  url=22
   optional/watchlist_package_names.stix2 total=     73  app_id=73
@@ -17,6 +17,7 @@ PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of an
   NCSC Appendix B package names (MOONSHINE/BADBAZAAR campaigns)  added=    73  mvt_dup=    0  dup_here=    0
   NCSC BADBAZAAR advisory                                        added=    53  mvt_dup=    0  dup_here=   19
   NCSC MOONSHINE advisory                                        added=    71  mvt_dup=    0  dup_here=    5
+  Recorded Future Intellexa Iraq Predator customer 2025-12       added=     8  mvt_dup=    0  dup_here=    0
   Zimperium zLabs 2023-Banking-Heist                             added=  2365  mvt_dup=    0  dup_here=    1
   Zimperium zLabs 2024-03-Copybara                               added=    31  mvt_dup=    0  dup_here=    4
   Zimperium zLabs 2024-07-OTP-Stealer                            added=106047  mvt_dup=    0  dup_here=   11

@@ -196,6 +196,17 @@
         "com.guanyincitta.chant", "com.dacd.dictionary", "com.example.astronomicalcalendarapp",
         "com.tibetan.translate"
       ]
+    },
+    {
+      "id": "recordedfuture-intellexa-iraq",
+      "campaign": "Recorded Future Intellexa Iraq Predator customer 2025-12",
+      "tier": "nation_state",
+      "url": "https://assets.recordedfuture.com/insikt-report-pdfs/2025/cta-2025-1203.pdf",
+      "published": "2025-12-03 (the report notes an update on 2026-02-20 with a minor correction)",
+      "attribution": "Recorded Future Insikt Group, report CTA-2025-1203 (Intellexa's Global Corporate Web), Appendix A. A web-fetch summary says Table 1 of the report describes these entries as likely linked to a Predator customer located in Iraq.",
+      "note": "Transcribed through a web-fetch tool that summarizes the PDF. Two extractions agreed, including per-value character counts. Not read from the raw PDF by a person: verify against Appendix A. The appendix states no reuse terms and the report's terms were not checked.",
+      "domain": ["badinigroup[.]com", "birura[.]com", "gardalul[.]com", "keep-badinigroups[.]com"],
+      "ip": ["5[.]253[.]43[.]92", "38[.]180[.]54[.]77", "45[.]86[.]231[.]8", "89[.]150[.]57[.]85"]
     }
   ],
   "reference_only": {

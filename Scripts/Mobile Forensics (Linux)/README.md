@@ -113,7 +113,7 @@ MVT removed `check-adb`, so there is no live-device MVT check; analysis goes thr
     --ioc-dir DIR       Load every *.stix2 directly inside DIR as extra IOCs (repeatable; sub-folders are ignored)
 -y, --yara PATH         YARA rules file or directory (repeatable)
     --syslog-seconds N  Live syslog capture length (default 60, 0 = skip)
-    --sysdiagnose       Capture a sysdiagnose (you trigger it on the device) and check it with MVT
+    --sysdiagnose       Capture a sysdiagnose (you trigger it on the device) and pass it to MVT's check-sysdiagnose (MVT 2026.11.30 only records device details there; review the archive by hand)
     --encrypt-backup    Enable backup encryption first if it is off (changes a device setting)
     --skip-backup       Skip the backup and MVT backup analysis
     --fast              mvt-ios check-backup --fast
@@ -126,7 +126,7 @@ MVT removed `check-adb`, so there is no live-device MVT check; analysis goes thr
 
 Environment: `MVT_IOS_BACKUP_PASSWORD` (otherwise prompted; never placed on a command line).
 
-**What it does, in order:** IOC recording, pairing, lockdown info and diagnostics, installed apps, provisioning and configuration profiles, crash reports, timed syslog, optional sysdiagnose, backup (with encryption handling), `decrypt-backup` and `check-backup`, a `Manifest.db` file inventory with heuristic path hits, then scans (executable-type check, optional YARA and ClamAV).
+**What it does, in order:** IOC recording, pairing, lockdown info and diagnostics, installed apps, provisioning and configuration profiles, crash reports, timed syslog, optional sysdiagnose, backup (with encryption handling), `decrypt-backup` and `check-backup`, a `Manifest.db` file inventory with heuristic path hits, then scans (executable-type check, optional YARA and ClamAV). If the phone drops off USB during the backup, the script notices after about 30 seconds, saves `backup/stall_diag_N.txt` (kernel log with wall-clock times, newest files written, whether the phone is reachable) and offers a retry.
 
 **Backup stalls:** the backup runs under a watchdog that watches the backup folder. If it stops growing for `--stall-timeout` seconds, the script saves `backup/stall_diag_N.txt` (free space, the most recently written files, device reachability, `usbmuxd`, kernel log tail) and, interactively, offers to retry with debug logging. A partial backup is kept as `backup/partial_attempt_N`. Before starting, it warns if host free space looks too small or the device has under 7% free storage. Also try `--backup-tool pymobiledevice3`, a direct USB port and a known-good cable, and keep the device unlocked and awake.
 
@@ -144,7 +144,7 @@ sudo ./android_forensic.sh --ioc-dir extra_iocs -i extra_iocs/optional/watchlist
 
 | File | Contents | Indicators |
 |---|---|---|
-| `nation_state_spyware.stix2` | DoNot, Lazarus, Coruna/DarkSword (Zimperium), ProSpy (Lookout), MOONSHINE and BADBAZAAR (NCSC) | 437 |
+| `nation_state_spyware.stix2` | DoNot, Lazarus, Coruna/DarkSword (Zimperium), ProSpy (Lookout), MOONSHINE and BADBAZAAR (NCSC), Intellexa Iraq (Recorded Future) | 445 |
 | `rat_trojan_stealer.stix2` | RATs, spyware and stealers (Zimperium), BTMOB lure (DomainTools) | 7,416 |
 | `banking_fraud_phishing.stix2` | banking, fraud, phishing, adware (Zimperium) | 7,075 |
 | `optional/watchlist_package_names.stix2` | NCSC Appendix B package names; many are also real apps | 73 |
