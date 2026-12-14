@@ -341,19 +341,34 @@ stall_diag() {
 # interactive) the process is stopped. Sets STALLED=1 in that case.
 backup_watched() {
   local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now n=0 ans
+  local t0 prev_size="" prev_t human rate pct el filebar
   shift 3
   start=$(ts); STALLED=0
   mkdir -p "$(dirname "$out")"
   PYTHONUNBUFFERED=1 "$@" >"$out" 2>&1 </dev/null &
   pid=$!
-  changed=$(date +%s)
+  changed=$(date +%s); t0="$changed"; prev_t="$changed"
   while kill -0 "$pid" 2>/dev/null; do
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null || break
     size="$(du -sb "$bdir" 2>/dev/null | cut -f1)"
-    printf '\r%s bytes in backup | %s        ' "${size:-?}" \
-      "$(tail -c 400 "$out" 2>/dev/null | tr '\r' '\n' | tail -n 1 | cut -c1-70)" >&2
     now=$(date +%s)
+    # Status line. idevicebackup2 prints two kinds of bars: "NN% Finished" is the whole
+    # backup; "NN% (x MB/y GB)" is only the file being transferred and can sit at 0%
+    # for a long time while one multi-GB file arrives. The byte count and rate are the
+    # reliable signs of progress.
+    human="${size:-?}"
+    if [[ "$size" =~ ^[0-9]+$ ]]; then human="$(numfmt --to=iec-i --suffix=B "$size" 2>/dev/null || echo "$size")"; fi
+    rate="?"
+    if [[ "$size" =~ ^[0-9]+$ ]] && [[ "$prev_size" =~ ^[0-9]+$ ]] && [ "$now" -gt "$prev_t" ]; then
+      rate="$(( (size - prev_size) / (now - prev_t) / 1048576 ))"
+    fi
+    prev_size="$size"; prev_t="$now"
+    el=$((now - t0))
+    pct="$(tail -c 20000 "$out" 2>/dev/null | tr '\r' '\n' | grep -o '[0-9]\+% Finished' | tail -n 1 | cut -d' ' -f1)"
+    filebar="$(tail -c 400 "$out" 2>/dev/null | tr '\r' '\n' | grep -o '[0-9]\+% ([^)]*)' | tail -n 1)"
+    printf '\r%02d:%02d:%02d | %s in backup | %s MiB/s | overall %s | current file %s        ' \
+      "$((el / 3600))" "$((el % 3600 / 60))" "$((el % 60))" "$human" "$rate" "${pct:--}" "${filebar:--}" >&2
     if [ "$size" != "$last" ]; then last="$size"; changed=$now; fi
     if [ "$STALL_TIMEOUT" -gt 0 ] && [ $((now - changed)) -ge "$STALL_TIMEOUT" ]; then
       n=$((n + 1)); echo >&2
@@ -832,6 +847,7 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
       log WARN "device has under 7% free storage; backups can be very slow or fail in that state"
     fi
   fi
+  log INFO "A full backup can take an hour or more. The status line shows total size, rate and overall percent; the per-file percent can stay at 0% during a multi-GB file."
   log INFO "Tips: keep the device unlocked and awake (set Auto-Lock to Never), use a direct USB port and a known-good cable, and avoid using the device during the backup."
   STALLED=0; BACKUP_ATTEMPT=0
   while :; do
