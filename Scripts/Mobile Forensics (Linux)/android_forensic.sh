@@ -93,6 +93,8 @@ Environment:
   MVT_ANDROID_BACKUP_PASSWORD   password for an encrypted adb backup (MVT reads it)
   BACKUP_TIMEOUT                seconds to wait for adb backup (default 3600)
   ANDROIDQF                     path to the androidqf binary (same as --androidqf)
+  UNPACK_MAX_MB, UNPACK_MAX_FILES   limits when unpacking APKs for YARA (default 2048 MiB,
+                                50000 files); an APK over either limit is skipped and listed
   KNOWN_INSTALLERS_RE           regex (ERE) of installer package names treated as app
                                 stores when listing sideloaded apps; default covers
                                 Play, Galaxy Store, Amazon, Huawei, Xiaomi, Heytap
@@ -742,6 +744,15 @@ for name in ("scans/ioc_hash_hits.txt", "scans/clamav_infected.txt", "scans/flag
     if os.path.isfile(p):
         n = sum(1 for _ in open(p, errors="replace"))
         print("%s\t%d lines" % (name, n))
+    else:
+        print("%s\tnot produced (the check did not run, or wrote no output)" % name)
+# These exist only when something unusual happened, so they are listed when present.
+for name, why in (("packages/rejected_package_names.txt",
+                   "package names from the device that are not valid Android package names (possible hostile device)"),
+                  ("scans/apk_unpack_skipped.txt", "APKs not unpacked for YARA (size limits or unreadable archive)")):
+    p = os.path.join(case, name)
+    if os.path.isfile(p):
+        print("ATTENTION\t%s\t%d lines: %s" % (name, sum(1 for _ in open(p, errors="replace")), why))
 PY
 }
 
@@ -762,7 +773,29 @@ write_report() {
     echo "Findings summary: FINDINGS.txt"
     echo "Command log:      logs/commands.tsv"
     echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
+    echo "Manifest anchor:  $(basename "$CASE").manifest.sha256, saved next to the case folder (a copy of SHA256SUMS's own digest)"
   } >"$CASE/REPORT.txt"
+}
+
+# write_manifest : hash every file in the case folder into SHA256SUMS and check that no file was
+# left out. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
+# so the result goes to the terminal only. The manifest's own digest is also saved next to the
+# case folder as <case>.manifest.sha256: a copy kept outside the folder is what lets a later
+# reader tell whether SHA256SUMS itself was rewritten.
+write_manifest() {
+  local files listed
+  ( set -o pipefail; cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
+      | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS ) \
+    || echo "WARNING: hashing reported errors; SHA256SUMS may be incomplete" >&2
+  files="$(cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
+  listed="$(wc -l <"$CASE/SHA256SUMS")"
+  if [ "$files" -eq "$listed" ]; then
+    echo "manifest: $listed files hashed, none missing" >&2
+  else
+    echo "WARNING: SHA256SUMS lists $listed of $files files; it is incomplete" >&2
+  fi
+  printf '%s  %s\n' "$(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" "$(basename "$CASE")/SHA256SUMS" \
+    >"$CASE.manifest.sha256" 2>/dev/null || echo "WARNING: could not write $CASE.manifest.sha256" >&2
 }
 
 finalize() {
@@ -773,8 +806,7 @@ finalize() {
   log INFO "finalizing: findings, report, manifest"
   summarize_findings
   write_report
-  ( cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
-      | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS )
+  write_manifest
   # No writes inside $CASE after this point (manifest must stay valid).
   if [ "$ARCHIVE" -eq 1 ]; then
     tar -C "$(dirname "$CASE")" -czf "$CASE.tar.gz" "$(basename "$CASE")" \
@@ -782,7 +814,7 @@ finalize() {
       && echo "archive: $CASE.tar.gz" >&2
   fi
   if [ -n "${SUDO_UID:-}" ] && [ "$(id -u)" -eq 0 ]; then
-    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$CASE" "$CASE".tar.gz* 2>/dev/null
+    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$CASE" "$CASE".tar.gz* "$CASE".manifest.sha256 2>/dev/null
   fi
   [ "$LOCK" -eq 0 ] || chmod -R a-w "$CASE" 2>/dev/null
   echo "done. case folder: $CASE" >&2
@@ -941,9 +973,80 @@ run pm_libs      "$PK/libraries.txt"          "${ADB[@]}" shell pm list librarie
 run pm_instr     "$PK/instrumentation.txt"    "${ADB[@]}" shell pm list instrumentation
 # Installer-source view: third-party apps not installed by a known store
 tr -d '\r' <"$PK/packages_full.txt" | KNOWN_INSTALLERS_RE="$KNOWN_INSTALLERS_RE" awk '
-  /\/data\/app\// && $0 !~ ("installer=(" ENVIRON["KNOWN_INSTALLERS_RE"] ")") {print}
+  /\/data\/app\// && $0 !~ ("installer=(" ENVIRON["KNOWN_INSTALLERS_RE"] ")([[:space:]]|$)") {print}
 ' >"$PK/packages_sideloaded.txt"
 log INFO "third-party apps with non-store installer: $(wc -l <"$PK/packages_sideloaded.txt")"
+
+# ----------------------------------------------- device-supplied names in host paths
+# Package names and device paths come from the device. A hostile device can return
+# "../../x" or similar, so they are checked before they are used in a host path.
+# valid_pkg NAME : true for a plausible Android package name (dot-separated segments of letters,
+# digits and underscores; a few system packages such as "android" have no dot).
+valid_pkg() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$ ]] && [ "${#1}" -le 255 ]; }
+# valid_remote_path P : absolute device path with no ".." component and no control characters.
+valid_remote_path() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "/$1/" in */../*) return 1 ;; esac
+  [[ "$1" != *[[:cntrl:]]* ]]
+}
+# reject_pkg RAW : a package name that is not valid is itself worth noting (a real device does not
+# return one), so it is logged, escaped so it cannot act on the terminal, and listed in FINDINGS.txt.
+reject_pkg() {
+  local raw; raw="$(printf '%q' "$1")"
+  log WARN "package name from the device is not a valid Android package name, skipped: $raw"
+  printf '%s\n' "$raw" >>"$PK/rejected_package_names.txt"
+}
+# unpack_apk APK DEST : unpack an APK for YARA with hard limits. APKs come from the device, so one
+# can be a zip bomb or carry entry names such as "../x". Python's zipfile is used because it never
+# creates symlinks, every entry is written below DEST only, and the bytes actually written are
+# counted (the sizes a zip declares can be false). Limits: UNPACK_MAX_MB, UNPACK_MAX_FILES.
+UNPACK_MAX_MB="${UNPACK_MAX_MB:-2048}";       [[ "$UNPACK_MAX_MB" =~ ^[0-9]+$ ]]    || UNPACK_MAX_MB=2048
+UNPACK_MAX_FILES="${UNPACK_MAX_FILES:-50000}"; [[ "$UNPACK_MAX_FILES" =~ ^[0-9]+$ ]] || UNPACK_MAX_FILES=50000
+unpack_apk() {
+  local apk="$1" dest="$2" why rc
+  why="$(python3 -I - "$apk" "$dest" "$UNPACK_MAX_FILES" "$((UNPACK_MAX_MB * 1048576))" <<'PY' 2>&1
+import os, stat, sys, zipfile
+apk, dest, max_files, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+try:
+    zf = zipfile.ZipFile(apk)
+    infos = zf.infolist()
+    declared = sum(i.file_size for i in infos)
+    if len(infos) > max_files or declared > max_bytes:
+        print("declares %d entries and %d bytes (limits %d entries, %d bytes)" % (len(infos), declared, max_files, max_bytes))
+        sys.exit(3)
+    root = os.path.realpath(dest)
+    os.makedirs(root, exist_ok=True)
+    written = 0
+    for i in infos:
+        if i.is_dir() or stat.S_ISLNK(i.external_attr >> 16):
+            continue
+        target = os.path.realpath(os.path.join(root, i.filename))
+        if target == root or not target.startswith(root + os.sep):
+            continue
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(i) as src, open(target, "wb") as out:
+            while True:
+                b = src.read(1 << 20)
+                if not b:
+                    break
+                written += len(b)
+                if written > max_bytes:
+                    print("wrote more than %d bytes while unpacking" % max_bytes)
+                    sys.exit(4)
+                out.write(b)
+except SystemExit:
+    raise
+except Exception as e:
+    print("could not unpack: %s" % e)
+    sys.exit(5)
+PY
+)"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -rf "$dest"
+    log WARN "not unpacking $(basename "$apk") for YARA: $why"
+    printf '%s\t%s\n' "$(basename "$(dirname "$apk")")/$(basename "$apk")" "$why" >>"$SC/apk_unpack_skipped.txt"
+  fi
+}
 
 # ------------------------------------------------------------ APK pulling
 APKDIR="$CASE/apks"
@@ -956,10 +1059,15 @@ if [ "$APK_MODE" != "none" ]; then
   n=0
   for pkg in "${PKGS[@]}"; do
     n=$((n+1)); [ $((n % 25)) -eq 0 ] && log INFO "apk pull progress: $n/${#PKGS[@]}"
+    if ! valid_pkg "$pkg"; then reject_pkg "$pkg"; continue; fi
     d="$APKDIR/$pkg"; mkdir -p "$d"
     "${ADB[@]}" shell pm path "$pkg" </dev/null 2>>"$PULLLOG" | tr -d '\r' | sed -n 's/^package://p' >"$d/remote_paths.txt"
     while IFS= read -r rp; do
       [ -n "$rp" ] || continue
+      if ! valid_remote_path "$rp"; then
+        log WARN "skipped an invalid device path for $pkg: $(printf '%q' "$rp")"
+        FAILED+=("apk pull $pkg (invalid device path)"); continue
+      fi
       if ! "${ADB[@]}" pull -a "$rp" "$d/" </dev/null >>"$PULLLOG" 2>&1; then
         FAILED+=("apk pull $pkg $rp")
       fi
@@ -1117,11 +1225,12 @@ fi
 if [ "${#YARA_RULES[@]}" -gt 0 ]; then
   if have yara; then
     TARGETS=("$APKDIR" "$PULL")
-    if [ "$APK_MODE" != "none" ] && have unzip; then
+    if [ "$APK_MODE" != "none" ] && have python3; then
       UNP="$CASE/scans/apk_unpacked"; mkdir -p "$UNP"
       tr -d '\r' <"$PK/packages_3p.txt" | sed -n 's/^package:.*=\(.*\)$/\1/p' | while IFS= read -r pkg; do
+        valid_pkg "$pkg" || continue
         for a in "$APKDIR/$pkg"/*.apk; do
-          [ -f "$a" ] && unzip -qq -o "$a" -d "$UNP/$pkg/$(basename "${a%.apk}")" 2>/dev/null
+          [ -f "$a" ] && unpack_apk "$a" "$UNP/$pkg/$(basename "${a%.apk}")"
         done
       done
       TARGETS+=("$UNP")

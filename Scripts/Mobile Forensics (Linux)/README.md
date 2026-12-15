@@ -90,7 +90,7 @@ Running without `sudo` is cleaner when `adb` and `idevice_id` can see the device
     --tools-dir DIR    Where to install androidqf if it has to be downloaded
 ```
 
-Environment: `MVT_ANDROID_BACKUP_PASSWORD`, `BACKUP_TIMEOUT` (seconds, default 3600), `ANDROIDQF`, `KNOWN_INSTALLERS_RE` (ERE of installer package names treated as app stores when flagging sideloaded apps).
+Environment: `MVT_ANDROID_BACKUP_PASSWORD`, `BACKUP_TIMEOUT` (seconds, default 3600), `ANDROIDQF`, `KNOWN_INSTALLERS_RE` (ERE of installer package names treated as app stores when flagging sideloaded apps), `UNPACK_MAX_MB` and `UNPACK_MAX_FILES` (limits when unpacking APKs for YARA; default 2048 MiB and 50000 files; an APK over a limit is skipped and listed in `FINDINGS.txt`).
 
 **What it does, in order:** IOC download and recording, device selection, device state (properties, kernel, mounts, SELinux, root artifacts, processes, sockets, settings, logcat), per-service `dumpsys`, package inventory with sideload detection, APK pull with hashes and signer certificates, file listings and targeted or full sdcard pull, bugreport, `adb backup`, androidqf, MVT checks (`check-androidqf`, `check-bugreport`, `check-backup`), then scans (hash-IOC matching, executable-type check, optional YARA and ClamAV).
 
@@ -203,7 +203,7 @@ Each run creates one case folder under the output root:
   case_info.txt     tool versions, options, device identifiers, host clock
   REPORT.txt        phases run, failed commands
   FINDINGS.txt      summary of MVT detections and scan hits
-  SHA256SUMS        hash of every file in the case
+  SHA256SUMS        hash of every file in the case (its own digest is also saved next to the folder as <case>.manifest.sha256)
   logs/             main.log, commands.tsv (UTC start/end, exit code, command), tool logs
   iocs/  device/  scans/  mvt/  backup/ ...
 ```
@@ -214,7 +214,11 @@ At the end, the manifest is written and the folder is made read-only (`--no-lock
 
 ```bash
 cd <case> && sha256sum -c SHA256SUMS
+# the manifest itself, using the copy kept outside the case folder:
+cd "$(dirname <case>)" && sha256sum -c <case>.manifest.sha256
 ```
+
+Package names and device paths returned by the device are checked before they are used in a host path; a name that is not a valid Android package name is skipped, logged and listed in `FINDINGS.txt` (`packages/rejected_package_names.txt`). Device IDs that are not valid UDIDs are ignored by the iOS script.
 
 `FINDINGS.txt` is a pointer to where to look, not a verdict. Read the underlying MVT output.
 
