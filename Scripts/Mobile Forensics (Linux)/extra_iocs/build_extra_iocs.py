@@ -108,6 +108,7 @@ HASH_KIND = {32: "md5", 40: "sha1", 64: "sha256"}
 PATTERN_KEY = {
     "sha256": "file:hashes.'SHA-256'", "sha1": "file:hashes.'SHA-1'", "md5": "file:hashes.MD5",
     "domain": "domain-name:value", "ip": "ipv4-addr:value", "url": "url:value", "app_id": "app:id",
+    "file_path": "file:path",
 }
 
 
@@ -222,6 +223,7 @@ def load_mvt_index(folder: Path):
         return have
     key_to_kind = {
         "domain-name:value": "domain", "ipv4-addr:value": "ip", "url:value": "url", "app:id": "app_id",
+        "file:path": "file_path",
         "file:hashes.sha256": "sha256", "file:hashes.sha1": "sha1", "file:hashes.md5": "md5",
     }
     rx = re.compile(r"^\[\s*([^=]+?)\s*=\s*'(.*)'\s*\]$")
@@ -240,7 +242,7 @@ def load_mvt_index(folder: Path):
             kind = key_to_kind.get(key)
             if kind:
                 v = m.group(2).strip()
-                have[kind].add(v.lower() if kind not in ("url", "app_id") else v)
+                have[kind].add(v.lower() if kind not in ("url", "app_id", "file_path") else v)
     return have
 
 
@@ -385,9 +387,16 @@ def process_manual(path: Path, b: Builder, rejects: Rejects, ref_out: list):
         camp = s["campaign"]
         b.campaign(tier, camp, desc, refs)
         note = f"{camp}: {s['url']}"
-        for kind_key in ("sha1", "sha256", "md5", "ip", "domain", "url", "app_id"):
+        for kind_key in ("sha1", "sha256", "md5", "ip", "domain", "url", "app_id", "file_path"):
             for raw in s.get(kind_key, []):
-                if kind_key == "app_id":
+                if kind_key == "file_path":
+                    # a device path, kept case-sensitive; MVT splits patterns on '=', so those, quotes,
+                    # whitespace and printf-style placeholders cannot be loaded or matched literally
+                    if not raw.startswith("/") or re.search(r"[='\"\s%]", raw):
+                        rejects.add("file path MVT cannot load or match literally", s["id"], raw)
+                        continue
+                    res = [("file_path", raw)]
+                elif kind_key == "app_id":
                     if raw in WELL_KNOWN_APPS:
                         rejects.add("mainstream app id left out of the watchlist", s["id"], raw)
                         continue

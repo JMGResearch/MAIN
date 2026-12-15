@@ -14,6 +14,7 @@ Their terms were not reviewed, except where stated below.
 | NCSC advisory, BADBAZAAR and MOONSHINE | Not reviewed. |
 | DomainTools BTMOB set, via ThreatCluster | Not reviewed. |
 | Recorded Future Insikt report CTA-2025-1203 (Intellexa), Appendix A | Not reviewed. The appendix states no reuse terms. |
+| Google Threat Intelligence Group, Intellexa zero-day exploits blog post | Not reviewed. |
 
 Check each source's terms before redistributing the data beyond defensive use.
 Every malware object in the STIX2 files names its source, and Zimperium sets name the repository commit; see `SOURCES.md`.
