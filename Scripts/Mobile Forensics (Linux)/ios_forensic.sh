@@ -597,11 +597,23 @@ printf 'start_utc\tend_utc\trc\tlabel\tcommand\n' >"$CMDLOG"
 # ------------------------------------------------------------- finalizing
 summarize_findings() {
   local out="$CASE/FINDINGS.txt"
-  python3 - "$CASE" >"$out" 2>&1 <<'PY'
+  YARA_RULES_GIVEN="${#YARA_RULES[@]}" python3 - "$CASE" >"$out" 2>&1 <<'PY'
 import json, os, sys
 case = sys.argv[1]
 mvt = os.path.join(case, "mvt")
 total = 0
+# A backup that did not finish cleanly can still hold enough for MVT to run, but then the result
+# covers only what was copied. This is printed first so that a "0 detections" line below it is
+# not read as a clean device.
+ci = os.path.join(case, "case_info.txt")
+if os.path.isfile(ci):
+    for line in open(ci, errors="replace"):
+        if line.startswith("backup_last_exit_code:"):
+            parts = line.split(":", 1)[1].split()
+            rc = parts[0] if parts else "?"
+            if rc != "0":
+                print("ATTENTION\tBACKUP INCOMPLETE (exit code %s): a clean MVT result below does not clear the device" % rc)
+                print("-" * 60)
 print("MVT detections (*_detected.json) and alerts.json")
 print("-" * 60)
 for d, _, files in os.walk(mvt):
@@ -634,7 +646,23 @@ for name in ("scans/flagged_executables.txt", "scans/interesting_paths.txt",
         print("%s\t%d lines" % (name, n))
     else:
         print("%s\tnot produced (the check did not run, or wrote no output)" % name)
-ci = os.path.join(case, "case_info.txt")
+# YARA writes one results file per rules file (scans/yara_<rules>.txt) and its errors next to it
+# (.err). Both are listed so that a match, or a rules file that failed to load, cannot go unnoticed.
+# With -s, yara prints each matched string on an extra line starting "0x"; the other lines are matches.
+scans = os.path.join(case, "scans")
+yara_seen = False
+for f in (sorted(os.listdir(scans)) if os.path.isdir(scans) else []):
+    p = os.path.join(scans, f)
+    if f.startswith("yara_") and f.endswith(".txt"):
+        yara_seen = True
+        lines = open(p, errors="replace").read().splitlines()
+        hits = sum(1 for l in lines if l.strip() and not l.startswith("0x"))
+        print("scans/%s\t%d YARA matches (%d lines)" % (f, hits, len(lines)))
+    elif f.startswith("yara_") and f.endswith(".err") and os.path.getsize(p) > 0:
+        print("ATTENTION\tscans/%s\tyara wrote errors; a rules file may not have loaded, so 0 matches proves nothing" % f)
+given = os.environ.get("YARA_RULES_GIVEN", "0")
+if given.isdigit() and int(given) > 0 and not yara_seen:
+    print("ATTENTION\tscans/yara_*.txt\t--yara was given but there is no YARA results file (yara missing, or nothing was scanned)")
 if os.path.isfile(ci):
     for line in open(ci, errors="replace"):
         if line.startswith("backup_"):
@@ -656,6 +684,10 @@ write_report() {
     echo "Failed/non-zero commands: ${#FAILED[@]}"
     [ "${#FAILED[@]}" -eq 0 ] || printf '  - %s\n' "${FAILED[@]:0:200}"
     echo
+    if [ -n "${BACKUP_RC:-}" ] && [ "$BACKUP_RC" != 0 ]; then
+      echo "ATTENTION: BACKUP INCOMPLETE (exit code $BACKUP_RC). The backup did not finish cleanly; a clean MVT result does not clear the device."
+      echo
+    fi
     echo "Findings summary: FINDINGS.txt"
     echo "Command log:      logs/commands.tsv"
     echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
@@ -664,16 +696,17 @@ write_report() {
 }
 
 # write_manifest : hash every file in the case folder into SHA256SUMS and check that no file was
-# left out. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
+# left out. Only the manifest itself (./SHA256SUMS at the top) is skipped: a collected file that
+# happens to be named SHA256SUMS in a subfolder is evidence and is hashed like any other. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
 # so the result goes to the terminal only. The manifest's own digest is also saved next to the
 # case folder as <case>.manifest.sha256: a copy kept outside the folder is what lets a later
 # reader tell whether SHA256SUMS itself was rewritten.
 write_manifest() {
   local files listed
-  ( set -o pipefail; cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
+  ( set -o pipefail; cd "$CASE" && find . -type f ! -path ./SHA256SUMS -print0 \
       | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS ) \
     || echo "WARNING: hashing reported errors; SHA256SUMS may be incomplete" >&2
-  files="$(cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
+  files="$(cd "$CASE" && find . -type f ! -path ./SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
   listed="$(wc -l <"$CASE/SHA256SUMS")"
   if [ "$files" -eq "$listed" ]; then
     echo "manifest: $listed files hashed, none missing" >&2

@@ -95,6 +95,8 @@ Environment:
   ANDROIDQF                     path to the androidqf binary (same as --androidqf)
   UNPACK_MAX_MB, UNPACK_MAX_FILES   limits when unpacking APKs for YARA (default 2048 MiB,
                                 50000 files); an APK over either limit is skipped and listed
+  UNPACK_TOTAL_MB               total size allowed for all unpacked APKs together (default
+                                8192 MiB); once it is used up, later APKs are skipped and listed
   KNOWN_INSTALLERS_RE           regex (ERE) of installer package names treated as app
                                 stores when listing sideloaded apps; default covers
                                 Play, Galaxy Store, Amazon, Huawei, Xiaomi, Heytap
@@ -709,7 +711,7 @@ printf 'start_utc\tend_utc\trc\tlabel\tcommand\n' >"$CMDLOG"
 summarize_findings() {
   local out="$CASE/FINDINGS.txt"
   have python3 || { echo "python3 missing; no findings summary" >"$out"; return; }
-  python3 - "$CASE" >"$out" 2>&1 <<'PY'
+  YARA_RULES_GIVEN="${#YARA_RULES[@]}" python3 - "$CASE" >"$out" 2>&1 <<'PY'
 import json, os, sys
 case = sys.argv[1]
 mvt = os.path.join(case, "mvt")
@@ -746,6 +748,23 @@ for name in ("scans/ioc_hash_hits.txt", "scans/clamav_infected.txt", "scans/flag
         print("%s\t%d lines" % (name, n))
     else:
         print("%s\tnot produced (the check did not run, or wrote no output)" % name)
+# YARA writes one results file per rules file (scans/yara_<rules>.txt) and its errors next to it
+# (.err). Both are listed so that a match, or a rules file that failed to load, cannot go unnoticed.
+# With -s, yara prints each matched string on an extra line starting "0x"; the other lines are matches.
+scans = os.path.join(case, "scans")
+yara_seen = False
+for f in (sorted(os.listdir(scans)) if os.path.isdir(scans) else []):
+    p = os.path.join(scans, f)
+    if f.startswith("yara_") and f.endswith(".txt"):
+        yara_seen = True
+        lines = open(p, errors="replace").read().splitlines()
+        hits = sum(1 for l in lines if l.strip() and not l.startswith("0x"))
+        print("scans/%s\t%d YARA matches (%d lines)" % (f, hits, len(lines)))
+    elif f.startswith("yara_") and f.endswith(".err") and os.path.getsize(p) > 0:
+        print("ATTENTION\tscans/%s\tyara wrote errors; a rules file may not have loaded, so 0 matches proves nothing" % f)
+given = os.environ.get("YARA_RULES_GIVEN", "0")
+if given.isdigit() and int(given) > 0 and not yara_seen:
+    print("ATTENTION\tscans/yara_*.txt\t--yara was given but there is no YARA results file (yara missing, or nothing was scanned)")
 # These exist only when something unusual happened, so they are listed when present.
 for name, why in (("packages/rejected_package_names.txt",
                    "package names from the device that are not valid Android package names (possible hostile device)"),
@@ -778,16 +797,17 @@ write_report() {
 }
 
 # write_manifest : hash every file in the case folder into SHA256SUMS and check that no file was
-# left out. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
+# left out. Only the manifest itself (./SHA256SUMS at the top) is skipped: a collected file that
+# happens to be named SHA256SUMS in a subfolder is evidence and is hashed like any other. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
 # so the result goes to the terminal only. The manifest's own digest is also saved next to the
 # case folder as <case>.manifest.sha256: a copy kept outside the folder is what lets a later
 # reader tell whether SHA256SUMS itself was rewritten.
 write_manifest() {
   local files listed
-  ( set -o pipefail; cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
+  ( set -o pipefail; cd "$CASE" && find . -type f ! -path ./SHA256SUMS -print0 \
       | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS ) \
     || echo "WARNING: hashing reported errors; SHA256SUMS may be incomplete" >&2
-  files="$(cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
+  files="$(cd "$CASE" && find . -type f ! -path ./SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
   listed="$(wc -l <"$CASE/SHA256SUMS")"
   if [ "$files" -eq "$listed" ]; then
     echo "manifest: $listed files hashed, none missing" >&2
@@ -999,20 +1019,27 @@ reject_pkg() {
 # unpack_apk APK DEST : unpack an APK for YARA with hard limits. APKs come from the device, so one
 # can be a zip bomb or carry entry names such as "../x". Python's zipfile is used because it never
 # creates symlinks, every entry is written below DEST only, and the bytes actually written are
-# counted (the sizes a zip declares can be false). Limits: UNPACK_MAX_MB, UNPACK_MAX_FILES.
+# counted (the sizes a zip declares can be false). Limits: UNPACK_MAX_MB and UNPACK_MAX_FILES for one
+# APK, UNPACK_TOTAL_MB for all unpacked APKs together (a device can hand over many APKs that each
+# stay under the per-APK limits, so the total is checked against what is already on disk).
 UNPACK_MAX_MB="${UNPACK_MAX_MB:-2048}";       [[ "$UNPACK_MAX_MB" =~ ^[0-9]+$ ]]    || UNPACK_MAX_MB=2048
 UNPACK_MAX_FILES="${UNPACK_MAX_FILES:-50000}"; [[ "$UNPACK_MAX_FILES" =~ ^[0-9]+$ ]] || UNPACK_MAX_FILES=50000
+UNPACK_TOTAL_MB="${UNPACK_TOTAL_MB:-8192}";   [[ "$UNPACK_TOTAL_MB" =~ ^[0-9]+$ ]]  || UNPACK_TOTAL_MB=8192
 unpack_apk() {
-  local apk="$1" dest="$2" why rc
-  why="$(python3 -I - "$apk" "$dest" "$UNPACK_MAX_FILES" "$((UNPACK_MAX_MB * 1048576))" <<'PY' 2>&1
+  local apk="$1" dest="$2" why rc used left
+  used="$(du -sb "${UNP:-$dest}" 2>/dev/null | cut -f1)"; used="${used:-0}"
+  left=$((UNPACK_TOTAL_MB * 1048576 - used)); [ "$left" -gt 0 ] || left=0
+  why="$(python3 -I - "$apk" "$dest" "$UNPACK_MAX_FILES" "$((UNPACK_MAX_MB * 1048576))" "$left" <<'PY' 2>&1
 import os, stat, sys, zipfile
-apk, dest, max_files, max_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+apk, dest, max_files, per_apk, left = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+max_bytes = min(per_apk, left)
 try:
     zf = zipfile.ZipFile(apk)
     infos = zf.infolist()
     declared = sum(i.file_size for i in infos)
     if len(infos) > max_files or declared > max_bytes:
-        print("declares %d entries and %d bytes (limits %d entries, %d bytes)" % (len(infos), declared, max_files, max_bytes))
+        print("declares %d entries and %d bytes (limits %d entries, %d bytes%s)" % (len(infos), declared, max_files, max_bytes,
+              "; the total unpack budget has only %d bytes left" % left if left < per_apk else ""))
         sys.exit(3)
     root = os.path.realpath(dest)
     os.makedirs(root, exist_ok=True)
