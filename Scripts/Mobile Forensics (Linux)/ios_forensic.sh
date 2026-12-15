@@ -632,6 +632,13 @@ for name in ("scans/flagged_executables.txt", "scans/interesting_paths.txt",
     if os.path.isfile(p):
         n = sum(1 for _ in open(p, errors="replace"))
         print("%s\t%d lines" % (name, n))
+    else:
+        print("%s\tnot produced (the check did not run, or wrote no output)" % name)
+ci = os.path.join(case, "case_info.txt")
+if os.path.isfile(ci):
+    for line in open(ci, errors="replace"):
+        if line.startswith("backup_"):
+            print("BACKUP\t" + line.rstrip())
 PY
 }
 
@@ -652,7 +659,29 @@ write_report() {
     echo "Findings summary: FINDINGS.txt"
     echo "Command log:      logs/commands.tsv"
     echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
+    echo "Manifest anchor:  $(basename "$CASE").manifest.sha256, saved next to the case folder (a copy of SHA256SUMS's own digest)"
   } >"$CASE/REPORT.txt"
+}
+
+# write_manifest : hash every file in the case folder into SHA256SUMS and check that no file was
+# left out. Nothing may be written inside $CASE after this runs (the manifest has to stay valid),
+# so the result goes to the terminal only. The manifest's own digest is also saved next to the
+# case folder as <case>.manifest.sha256: a copy kept outside the folder is what lets a later
+# reader tell whether SHA256SUMS itself was rewritten.
+write_manifest() {
+  local files listed
+  ( set -o pipefail; cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
+      | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS ) \
+    || echo "WARNING: hashing reported errors; SHA256SUMS may be incomplete" >&2
+  files="$(cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 | tr -cd '\0' | wc -c)"
+  listed="$(wc -l <"$CASE/SHA256SUMS")"
+  if [ "$files" -eq "$listed" ]; then
+    echo "manifest: $listed files hashed, none missing" >&2
+  else
+    echo "WARNING: SHA256SUMS lists $listed of $files files; it is incomplete" >&2
+  fi
+  printf '%s  %s\n' "$(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" "$(basename "$CASE")/SHA256SUMS" \
+    >"$CASE.manifest.sha256" 2>/dev/null || echo "WARNING: could not write $CASE.manifest.sha256" >&2
 }
 
 finalize() {
@@ -664,8 +693,7 @@ finalize() {
   log INFO "finalizing: findings, report, manifest"
   summarize_findings
   write_report
-  ( cd "$CASE" && find . -type f ! -name SHA256SUMS -print0 \
-      | xargs -0 -r -n 64 -P 4 sha256sum | LC_ALL=C sort -k2 >SHA256SUMS )
+  write_manifest
   # No writes inside $CASE after this point (manifest must stay valid).
   if [ "$ARCHIVE" -eq 1 ]; then
     tar -C "$(dirname "$CASE")" -czf "$CASE.tar.gz" "$(basename "$CASE")" \
@@ -673,7 +701,7 @@ finalize() {
       && echo "archive: $CASE.tar.gz" >&2
   fi
   if [ -n "${SUDO_UID:-}" ] && [ "$(id -u)" -eq 0 ]; then
-    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$CASE" "$CASE".tar.gz* 2>/dev/null
+    chown -R "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$CASE" "$CASE".tar.gz* "$CASE".manifest.sha256 2>/dev/null
   fi
   [ "$LOCK" -eq 0 ] || chmod -R a-w "$CASE" 2>/dev/null
   echo "done. case folder: $CASE" >&2
@@ -749,6 +777,13 @@ log INFO "IOC files recorded: $(wc -l <"$CASE/logs/ioc_files.sha256")"
 phase "device selection and pairing"
 run idevice_id_list "$CASE/device/idevice_id.txt" idevice_id -l
 mapfile -t READY < <(tr -d '\r' <"$CASE/device/idevice_id.txt" | sed '/^$/d')
+# The id comes from the USB device and is used in host paths below. A real UDID is hex (with a
+# dash on newer phones); anything else is dropped here and reported.
+_ok=()
+for _u in "${READY[@]}"; do
+  if [[ "$_u" =~ ^[0-9A-Fa-f-]{8,64}$ ]]; then _ok+=("$_u"); else log WARN "ignoring a device id that is not a valid UDID: $(printf '%q' "$_u")"; fi
+done
+READY=(); [ "${#_ok[@]}" -eq 0 ] || READY=("${_ok[@]}")
 if [ -z "$UDID" ]; then
   case ${#READY[@]} in
     0) die "no iOS device found over USB. Unlock it, tap Trust, check cable, check usbmuxd." ;;
@@ -892,7 +927,7 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
   fi
   log INFO "A full backup can take an hour or more. The status line shows total size, rate and overall percent; the per-file percent can stay at 0% during a multi-GB file."
   log INFO "Tips: keep the device unlocked and awake (set Auto-Lock to Never), use a direct USB port and a known-good cable, and avoid using the device during the backup."
-  STALLED=0; BACKUP_ATTEMPT=0
+  STALLED=0; BACKUP_ATTEMPT=0; BACKUP_RC=0
   while :; do
     BACKUP_ATTEMPT=$((BACKUP_ATTEMPT + 1))
     if [ "$BACKUP_TOOL" = "pymobiledevice3" ]; then
@@ -904,6 +939,7 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
     fi
     log INFO "backup attempt $BACKUP_ATTEMPT: ${BKCMD[*]}"
     backup_watched "backup_attempt_$BACKUP_ATTEMPT" "$CASE/logs/backup_attempt_$BACKUP_ATTEMPT.log" "$BK" "${BKCMD[@]}"
+    BACKUP_RC=$?
     if [ "$STALLED" -eq 1 ] && [ "$IS_TTY" -eq 1 ] && [ "$BACKUP_ATTEMPT" -lt 3 ]; then
       if [ "$DROPPED" -eq 1 ]; then
         log WARN "waiting up to 3 minutes for the phone to be listed on USB again"
@@ -925,6 +961,8 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
     fi
     break
   done
+  echo "backup_last_exit_code: $BACKUP_RC (attempts: $BACKUP_ATTEMPT)" >>"$CASE/case_info.txt"
+  [ "$BACKUP_RC" -eq 0 ] || log WARN "the last backup attempt ended with rc=$BACKUP_RC; the backup may be incomplete, and the MVT results cover only what was copied"
   BKDIR="$BK/$UDID"
   if [ ! -f "$BKDIR/Manifest.plist" ]; then
     # fall back to any single UDID-like subfolder containing a Manifest.plist
