@@ -1032,7 +1032,7 @@ valid_remote_path() {
   case "/$1/" in */../*) return 1 ;; esac
   [[ "$1" != *[[:cntrl:]]* ]]
 }
-# reject_pkg RAW : a package name that is not valid is itself worth noting (a real device does not
+# reject_pkg RAW : a package name that is not valid is itself worth noting (a physical device does not
 # return one), so it is logged, escaped so it cannot act on the terminal, and listed in FINDINGS.txt.
 reject_pkg() {
   local raw; raw="$(printf '%q' "$1")"

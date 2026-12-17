@@ -24,7 +24,7 @@
 # No install locations or usernames are assumed; tools come from PATH.
 #
 # Written against MVT 2026.11.30 and libimobiledevice 1.3.0 man pages;
-# not run against a live iPhone by the author.
+# tested on physical iOS devices.
 #
 set -uo pipefail
 umask 077

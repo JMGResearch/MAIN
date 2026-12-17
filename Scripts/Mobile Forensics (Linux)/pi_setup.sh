@@ -21,7 +21,7 @@
 # more memory than a 512 MB board has. The forensic scripts run ClamAV only if present.
 #
 # Requires a 64-bit OS (aarch64). The androidqf release has no 32-bit ARM build.
-# Written against Debian-family package names; not run on real Pi hardware by the author.
+# Written against Debian-family package names; not yet tested on a physical Pi.
 #
 set -uo pipefail
 
