@@ -69,7 +69,7 @@ Usage: android_forensic.sh [options]
       --sdcard MODE      targeted | full | none    (default: targeted)
       --pull PATH        Extra remote path to pull (repeatable)
       --androidqf PATH   androidqf binary (default: $ANDROIDQF, then PATH)
-      --qf-fast          androidqf fast mode (-f)
+      --qf-fast          androidqf fast mode (-fast)
       --vt               VirusTotal lookup of non-system APK file hashes via MVT
                          (SHA-256 only, no uploads). Asks for the API key at a hidden
                          prompt and offers to save it; or uses MVT_VT_API_KEY /
@@ -772,6 +772,12 @@ for name, why in (("packages/rejected_package_names.txt",
     p = os.path.join(case, name)
     if os.path.isfile(p):
         print("ATTENTION\t%s\t%d lines: %s" % (name, sum(1 for _ in open(p, errors="replace")), why))
+# androidqf with a key.txt next to it writes only an age-encrypted archive, which MVT cannot read:
+# its "0 detections" would cover the bugreport and backup only.
+qf = os.path.join(case, "androidqf")
+for f in (sorted(os.listdir(qf)) if os.path.isdir(qf) else []):
+    if f.endswith(".zip.age"):
+        print("ATTENTION\tandroidqf/%s\tencrypted androidqf acquisition; MVT did not check it (decrypt with age, then mvt-android check-androidqf)" % f)
 PY
 }
 
@@ -928,6 +934,15 @@ log INFO "md5 IOCs loaded: $(wc -l <"$HASH_IOCS_MD5"); sha1 IOCs loaded: $(wc -l
 
 # ----------------------------------------------------------- device select
 phase "device selection"
+if [ "$SKIP_QF" -eq 0 ]; then
+  # androidqf runs "adb kill-server" when it starts. If the adb server running now belongs to
+  # another user (for example your own while this script runs under sudo), the server androidqf
+  # starts uses a different adb key, and the phone asks to authorize it in the middle of the run;
+  # androidqf then repeats "Unable to get device state ... Trying again in 5 seconds", which looks
+  # like a hang. Restarting the server here moves any such prompt to this step.
+  log INFO "restarting the adb server as $(id -un) (androidqf restarts it later anyway)"
+  adb kill-server >/dev/null 2>&1
+fi
 adb start-server >/dev/null 2>&1
 run adb_devices "$CASE/device/adb_devices.txt" adb devices -l
 mapfile -t READY < <(adb devices 2>/dev/null | tr -d '\r' | awk 'NR>1 && $2=="device" {print $1}')
@@ -1188,19 +1203,79 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
 fi
 
 # -------------------------------------------------------------- androidqf
+# run_androidqf ARGS... : run androidqf and undo two side effects it has on the folder that holds
+# its binary (checked against the androidqf 1.8.3 source):
+#  - when it finishes it deletes the file named "adb" in that folder, assuming it unpacked it
+#    there. An adb that was already there (androidqf kept next to platform-tools, say) is copied
+#    first and put back.
+#  - with a key.txt in that folder it writes an age-encrypted <uuid>.zip.age there instead of
+#    into -o, and deletes the -o folder. The archive is moved into the case.
+run_androidqf() {
+  local qfdir keep="" rc f old
+  local -a age_before=()
+  qfdir="$(dirname "$ANDROIDQF_BIN")"
+  if [ -e "$qfdir/adb" ] || [ -L "$qfdir/adb" ]; then
+    keep="$(mktemp -d "${TMPDIR:-/tmp}/adbkeep.XXXXXX" 2>/dev/null)" && cp -a "$qfdir/adb" "$keep/adb" \
+      || { log WARN "could not copy $qfdir/adb; androidqf will delete it when it finishes"; keep=""; }
+  fi
+  if [ -f "$qfdir/key.txt" ]; then
+    log WARN "key.txt is next to androidqf: it writes an encrypted <uuid>.zip.age, which MVT cannot read until it is decrypted"
+    mapfile -t age_before < <(find "$qfdir" -maxdepth 1 -name '*.zip.age' 2>/dev/null)
+  fi
+  run_tty androidqf "$ANDROIDQF_BIN" "$@"
+  rc=$?
+  if [ -n "$keep" ]; then
+    if [ ! -e "$qfdir/adb" ] && [ ! -L "$qfdir/adb" ]; then
+      cp -a "$keep/adb" "$qfdir/adb" && log INFO "put back $qfdir/adb (androidqf deletes the adb next to it when it finishes)"
+    fi
+    rm -f "$keep/adb"; rmdir "$keep" 2>/dev/null
+  fi
+  if [ -f "$qfdir/key.txt" ]; then
+    mkdir -p "$CASE/androidqf"
+    for f in "$qfdir"/*.zip.age; do
+      [ -f "$f" ] || continue
+      for old in "${age_before[@]}"; do [ "$old" != "$f" ] || continue 2; done
+      mv "$f" "$CASE/androidqf/" && log INFO "moved androidqf's encrypted archive into the case: androidqf/$(basename "$f")"
+    done
+  fi
+  return "$rc"
+}
+
 QF_TARGET=""
 if [ "$SKIP_QF" -eq 0 ]; then
   phase "androidqf (interactive: answer its prompts)"
+  log INFO "androidqf asks about a backup, intrusion logs and which APKs to download, and waits for Enter when it has finished."
+  # "-fast", not "-f": in androidqf 1.8.3 "-f" is registered to verbose mode, so it never enabled fast mode.
   QFARGS=(-s "$SERIAL" -o "$CASE/androidqf" -v)
-  [ "$QF_FAST" -eq 1 ] && QFARGS+=(-f)
-  run_tty androidqf "$ANDROIDQF_BIN" "${QFARGS[@]}"
-  QF_META="$(find "$CASE/androidqf" -name acquisition.json -print -quit 2>/dev/null)"
-  if [ -n "$QF_META" ]; then
-    QF_TARGET="$(dirname "$QF_META")"
+  [ "$QF_FAST" -eq 1 ] && QFARGS+=(-fast)
+  run_androidqf "${QFARGS[@]}"
+  # With -o, androidqf writes acquisition.json at the top of that folder. Deeper copies are not
+  # used: its tmp/ module copies files from the device, which can carry any name.
+  if [ -f "$CASE/androidqf/acquisition.json" ]; then
+    QF_TARGET="$CASE/androidqf"
   else
-    QF_TARGET="$(find "$CASE/androidqf" -maxdepth 2 -name '*.zip' -print -quit 2>/dev/null)"
+    # a zipped acquisition, accepted only if it holds acquisition.json (bugreport.zip does not)
+    QF_TARGET="$(find "$CASE/androidqf" -maxdepth 2 -name '*.zip' -print0 2>/dev/null | python3 -I -c '
+import sys, zipfile
+for p in sys.stdin.buffer.read().split(b"\0"):
+    if not p:
+        continue
+    p = p.decode(errors="surrogateescape")
+    try:
+        if any(n.rsplit("/", 1)[-1] == "acquisition.json" for n in zipfile.ZipFile(p).namelist()):
+            print(p)
+            break
+    except Exception:
+        pass
+')"
   fi
-  [ -n "$QF_TARGET" ] && log INFO "androidqf output: $QF_TARGET" || log WARN "androidqf output not found under $CASE/androidqf"
+  if [ -n "$QF_TARGET" ]; then
+    log INFO "androidqf output: $QF_TARGET"
+  elif compgen -G "$CASE/androidqf/*.zip.age" >/dev/null; then
+    log WARN "androidqf output is encrypted (androidqf/*.zip.age); MVT skipped it. Decrypt with: age -d -i <private key> -o acq.zip <file>.zip.age, then run mvt-android check-androidqf acq.zip"
+  else
+    log WARN "androidqf output not found under $CASE/androidqf"
+  fi
 fi
 
 # -------------------------------------------------------------------- MVT
