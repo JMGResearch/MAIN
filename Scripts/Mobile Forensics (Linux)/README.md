@@ -15,14 +15,14 @@ Two Bash scripts that run a mobile-device acquisition and analysis workflow end 
 - `shellcheck` clean; both scripts pass `bash -n`.
 - Exercised end to end against mock `adb`, `androidqf`, `mvt-*` and `idevice*` tools, including the install prompts, save-location creation, missing-tool aborts, encrypted and unencrypted iOS backup paths and the iOS stall watchdog.
 - Written against MVT 2026.11.30, androidqf 1.8.3 and libimobiledevice 1.3.0 (man pages).
-- Not yet validated end to end on real devices with the current versions.
+- Tested end to end on physical Android and iOS devices. The Raspberry Pi setup (`pi_setup.sh`) is the only part not yet tested.
 
 A clean result is not proof that a device is clean. MVT only reports what matches its indicators and checks.
 
 ## Requirements
 
 - Linux with GNU coreutils, findutils and grep (the scripts use `find -print0`, `sort -z`, `stat -c`, `readlink -f`, `xargs -P`). Not tested or supported on macOS.
-- Bash 4+, Python 3, `sha256sum`.
+- Bash 4.4+ (older Bash aborts on empty arrays under `set -u`), Python 3, `sha256sum`.
 - **Android:** `adb`, `mvt` (provides `mvt-android`), `androidqf`. USB debugging enabled and the host key accepted on the device.
 - **iOS:** `idevice_id`, `ideviceinfo`, `idevicepair`, `idevicebackup2` (package `libimobiledevice-utils`), `usbmuxd`, `mvt` (provides `mvt-ios`). The device must be unlocked and trusted.
 - **Optional:** `yara`, `clamscan` (ClamAV), `unzip`, `file`, `apksigner`, `aapt`/`aapt2` (Android); `ideviceinstaller`, `pymobiledevice3` (iOS).
@@ -94,7 +94,14 @@ Environment: `MVT_ANDROID_BACKUP_PASSWORD`, `BACKUP_TIMEOUT` (seconds, default 3
 
 **What it does, in order:** IOC download and recording, device selection, device state (properties, kernel, mounts, SELinux, root artifacts, processes, sockets, settings, logcat), per-service `dumpsys`, package inventory with sideload detection, APK pull with hashes and signer certificates, file listings and targeted or full sdcard pull, bugreport, `adb backup`, androidqf, MVT checks (`check-androidqf`, `check-bugreport`, `check-backup`), then scans (hash-IOC matching, executable-type check, optional YARA and ClamAV).
 
-`adb backup` needs you to unlock the device and confirm on screen. androidqf asks its own questions interactively.
+`adb backup` needs you to unlock the device and confirm on screen. androidqf asks its own questions interactively (backup, intrusion logs, which APKs to download) and waits for Enter when it has finished.
+
+**androidqf behaviour the script works around** (checked against the androidqf 1.8.3 source):
+
+- `--qf-fast` passes `-fast`. androidqf's `-f` turns on verbose output, not fast mode.
+- androidqf restarts the adb server when it starts. Under `sudo`, a server started by your own user would come back as root's, with a different adb key, and the phone would ask to allow USB debugging again partway through. androidqf would then keep printing "Trying again in 5 seconds", which looks like a hang. The script restarts the server itself at device selection, so any such prompt appears there.
+- When androidqf finishes, it deletes the file named `adb` in its own folder (it assumes it unpacked it there). If an `adb` was already there, the script copies it first and puts it back. Keeping androidqf in a folder of its own avoids this.
+- A `key.txt` (age public key) next to androidqf makes it write only an encrypted `<uuid>.zip.age` into its own folder and delete the case's `androidqf/` folder. The script moves the archive into `androidqf/`. MVT cannot read it, so `FINDINGS.txt` prints an `ATTENTION` line. Decrypt with `age -d -i <private key> -o acq.zip <uuid>.zip.age`, then run `mvt-android check-androidqf acq.zip`.
 
 MVT removed `check-adb`, so there is no live-device MVT check; analysis goes through androidqf output, the bugreport and the backup.
 
@@ -166,7 +173,7 @@ python3 extra_iocs/build_extra_iocs.py --zimperium zimperium-ioc \
   --out extra_iocs
 ```
 
-`manual_sources.json` holds the values read from reports by hand. Re-check them against the original reports before relying on them. `build_report.txt` lists counts per campaign, duplicates and every rejected value with the reason.
+`manual_sources.json` holds the values read from reports by hand. Re-check them against the original reports before relying on them. `build_report.txt` lists counts per campaign, duplicates and every rejected value with the reason. An output file the build has no data for (for example `banking_fraud_phishing.stix2` when only `--manual` is given) is removed from `--out` if an earlier build left one, and the report says so.
 
 ## Raspberry Pi unit (optional)
 
@@ -192,7 +199,7 @@ Notes:
 - ClamAV is deliberately not installed: its signature database typically needs far more memory than a 512 MB board has. The forensic scripts use it only if present.
 - With 512 MB of RAM, MVT analysis of a large iOS backup may run out of memory. Write large cases to external, encrypted storage, not the SD card.
 - Confirm the clock is synchronized (`timedatectl`) before each case; otherwise log timestamps will be wrong.
-- Not yet run on real Pi hardware.
+- Not yet tested on a physical Pi.
 
 ## Output
 

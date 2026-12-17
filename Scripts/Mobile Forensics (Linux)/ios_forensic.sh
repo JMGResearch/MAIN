@@ -24,7 +24,7 @@
 # No install locations or usernames are assumed; tools come from PATH.
 #
 # Written against MVT 2026.11.30 and libimobiledevice 1.3.0 man pages;
-# not run against a live iPhone by the author.
+# tested on physical iOS devices.
 #
 set -uo pipefail
 umask 077
@@ -47,6 +47,7 @@ BACKUP_TOOL="idevicebackup2"
 BACKUP_DEBUG=0
 STALL_TIMEOUT=900
 STALLED=0
+STALL_N=0             # stall_diag_N.txt numbering, continued across backup attempts
 DROPPED=0
 OFFLINE=0
 ARCHIVE=0
@@ -326,7 +327,7 @@ stall_diag() {
   {
     echo "${4:-stall detected: $(ts)  (backup folder size unchanged for ${STALL_TIMEOUT}s)}"
     echo; echo "== host free space";            df -h "$BK" 2>&1
-    echo; echo "== backup folder size (bytes)"; du -sb "$2" 2>&1
+    echo; echo "== backup folder size, this attempt (bytes)"; backup_size "$2" 2>&1
     echo; echo "== 25 most recently written files (the path shows where it stopped)"
     find "$2" -type f -printf '%T+ %s %p\n' 2>/dev/null | sort -r | head -n 25
     echo; echo "== last 40 lines of the backup log"
@@ -352,23 +353,31 @@ wait_for_device() {
   return 1
 }
 
+# backup_size BDIR : bytes written by the current attempt. Earlier attempts kept as
+# partial_attempt_N and the stall_diag_N.txt files are left out, so the status line shows
+# this attempt only and writing diagnostics does not count as backup progress.
+backup_size() { du -sb --exclude='partial_attempt_*' --exclude='stall_diag_*' "$1" | cut -f1; }
+
 # backup_watched LABEL LOGFILE BDIR CMD... : run a backup in the background and
 # watch the backup folder. If its size does not change for STALL_TIMEOUT seconds
 # it is treated as stalled: diagnostics are saved and (after asking, if
 # interactive) the process is stopped. Sets STALLED=1 in that case.
 backup_watched() {
-  local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now n=0 ans gone=0 ids
+  local label="$1" out="$2" bdir="$3" start rc pid size last="" changed now ans gone=0 ids
   local t0 prev_size="" prev_t human rate pct el filebar
   shift 3
   start=$(ts); STALLED=0; DROPPED=0
   mkdir -p "$(dirname "$out")"
-  PYTHONUNBUFFERED=1 "$@" >"$out" 2>&1 </dev/null &
+  # Bash starts background jobs with SIGINT ignored. The stall handling below stops the tool
+  # with SIGINT first (a clean stop), so the default action is restored for this job; without
+  # it a tool that keeps the default handler (pymobiledevice3) ignores the signal.
+  ( trap - INT; export PYTHONUNBUFFERED=1; exec "$@" ) >"$out" 2>&1 </dev/null &
   pid=$!
   changed=$(date +%s); t0="$changed"; prev_t="$changed"
   while kill -0 "$pid" 2>/dev/null; do
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null || break
-    size="$(du -sb "$bdir" 2>/dev/null | cut -f1)"
+    size="$(backup_size "$bdir" 2>/dev/null)"
     now=$(date +%s)
     # Status line. idevicebackup2 prints two kinds of bars: "NN% Finished" is the whole
     # backup; "NN% (x MB/y GB)" is only the file being transferred and can sit at 0%
@@ -391,26 +400,29 @@ backup_watched() {
     ids="$(timeout 8 idevice_id -l 2>/dev/null | tr -d '\r')"
     case $'\n'"$ids"$'\n' in *$'\n'"$UDID"$'\n'*) gone=0 ;; *) gone=$((gone + 1)) ;; esac
     if [ "$gone" -ge 3 ]; then
-      n=$((n + 1)); echo >&2
+      STALL_N=$((STALL_N + 1)); echo >&2
       DROPPED=1; STALLED=1
       log WARN "the phone has not been listed on USB for about 30 s (it dropped off the bus); stopping the backup"
-      stall_diag "$n" "$bdir" "$out" "phone dropped off USB, detected: $(ts)"
+      stall_diag "$STALL_N" "$bdir" "$out" "phone dropped off USB, detected: $(ts)"
       kill -TERM "$pid" 2>/dev/null; sleep 3
       kill -KILL "$pid" 2>/dev/null
       break
     fi
     if [ "$size" != "$last" ]; then last="$size"; changed=$now; fi
     if [ "$STALL_TIMEOUT" -gt 0 ] && [ $((now - changed)) -ge "$STALL_TIMEOUT" ]; then
-      n=$((n + 1)); echo >&2
-      stall_diag "$n" "$bdir" "$out"
+      STALL_N=$((STALL_N + 1)); echo >&2
+      stall_diag "$STALL_N" "$bdir" "$out"
       if [ "$IS_TTY" -eq 1 ]; then
         read -r -p "No new backup data for ${STALL_TIMEOUT}s. Keep waiting? [y/N] " ans
         case "$ans" in y|Y|yes|YES) changed=$(date +%s); continue ;; esac
       fi
       STALLED=1
       log WARN "backup stalled; stopping it"
-      kill -INT "$pid" 2>/dev/null; sleep 15
-      kill -TERM "$pid" 2>/dev/null; sleep 5
+      # up to 15 s for a clean stop, then 5 s after TERM; stop waiting once the tool is gone
+      kill -INT "$pid" 2>/dev/null
+      for _ in {1..15}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      kill -TERM "$pid" 2>/dev/null
+      for _ in {1..5}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
       kill -KILL "$pid" 2>/dev/null
       break
     fi
@@ -801,7 +813,14 @@ else
 fi
 declare -a IOCARGS=()
 for f in "${EXTRA_IOCS[@]}"; do
-  if [ -f "$f" ]; then cp -p "$f" "$CASE/iocs/extra/"; IOCARGS+=(-i "$f"); else log WARN "IOC file not found: $f"; fi
+  if [ -f "$f" ]; then
+    # Two IOC files can share a name (from different folders); keep both copies in the case.
+    _dst="$CASE/iocs/extra/$(basename "$f")"
+    [ ! -e "$_dst" ] || _dst="$CASE/iocs/extra/${#IOCARGS[@]}_$(basename "$f")"
+    cp -p "$f" "$_dst"; IOCARGS+=(-i "$f")
+  else
+    log WARN "IOC file not found: $f"
+  fi
 done
 ( cd "$CASE/iocs" && find . -type f -print0 | xargs -0 -r sha256sum ) >"$CASE/logs/ioc_files.sha256" 2>/dev/null
 log INFO "IOC files recorded: $(wc -l <"$CASE/logs/ioc_files.sha256")"
@@ -824,7 +843,7 @@ if [ -z "$UDID" ]; then
     *) die "multiple devices (${READY[*]}); pass --udid" ;;
   esac
 else
-  printf '%s\n' "${READY[@]}" | grep -qxF -- "$UDID" || die "UDID $UDID not found over USB: ${READY[*]:-none}"
+  printf '%s\n' "${READY[@]}" | grep -xF -- "$UDID" >/dev/null || die "UDID $UDID not found over USB: ${READY[*]:-none}"
 fi
 echo "device_udid:    $UDID" >>"$CASE/case_info.txt"
 export PYMOBILEDEVICE3_UDID="$UDID"
@@ -873,23 +892,28 @@ phase "installed apps and profiles"
 AP="$CASE/apps"; PR="$CASE/profiles"
 if have ideviceinstaller; then
   QUIET_FAIL=1
+  # ideviceinstaller 1.1.x takes "-l -o OPTION"; 1.2.0 replaced that with subcommands
+  # ("list --all|--user [--xml]", "list-archives"). The first call decides the form for all four.
   if run apps_all "$AP/apps_all.txt" ideviceinstaller -u "$UDID" -l -o list_all; then
-    :
+    run apps_all_xml  "$AP/apps_all.xml"      ideviceinstaller -u "$UDID" -l -o list_all -o xml
+    run apps_user     "$AP/apps_user.txt"     ideviceinstaller -u "$UDID" -l -o list_user
+    run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" --list-archives
   else
-    # newer ideviceinstaller uses subcommands
     unset 'FAILED[${#FAILED[@]}-1]' 2>/dev/null
-    run apps_all_alt "$AP/apps_all.txt" ideviceinstaller -u "$UDID" list --all
+    run apps_all_alt  "$AP/apps_all.txt"      ideviceinstaller -u "$UDID" list --all
+    run apps_all_xml  "$AP/apps_all.xml"      ideviceinstaller -u "$UDID" list --all --xml
+    run apps_user     "$AP/apps_user.txt"     ideviceinstaller -u "$UDID" list --user
+    run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" list-archives
   fi
-  run apps_all_xml "$AP/apps_all.xml" ideviceinstaller -u "$UDID" -l -o list_all -o xml
-  run apps_user    "$AP/apps_user.txt" ideviceinstaller -u "$UDID" -l -o list_user
-  run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" --list-archives
   QUIET_FAIL=0
 fi
 have pymobiledevice3 && run apps_pmd3 "$AP/apps_pymobiledevice3.txt" pymobiledevice3 apps list
 if have ideviceprovision; then
   run prov_list "$PR/provisioning_list.txt" ideviceprovision -u "$UDID" list
   mkdir -p "$PR/mobileprovision"
-  run prov_dump "$PR/provisioning_dump.log" ideviceprovision -u "$UDID" dump "$PR/mobileprovision"
+  # "copy PATH" retrieves every profile into PATH as UUID.mobileprovision ("dump FILE" only
+  # prints a local file, so it cannot collect anything from the device).
+  run prov_copy "$PR/provisioning_copy.log" ideviceprovision -u "$UDID" copy "$PR/mobileprovision"
 fi
 have pymobiledevice3 && run cfg_profiles "$PR/config_profiles.txt" pymobiledevice3 profile list
 
@@ -927,10 +951,10 @@ BK="$CASE/backup"
 BKDIR=""
 CHECK_TARGET=""
 if [ "$SKIP_BACKUP" -eq 0 ]; then
-  phase "backup (idevicebackup2)"
+  phase "backup ($BACKUP_TOOL)"
   WILL_ENCRYPT="$(ideviceinfo -u "$UDID" -q com.apple.mobile.backup -k WillEncrypt 2>/dev/null | tr -d '\r' | head -1)"
   echo "backup_will_encrypt: ${WILL_ENCRYPT:-unknown}" >>"$CASE/case_info.txt"
-  if ! printf '%s' "$WILL_ENCRYPT" | grep -qi '^true'; then
+  if ! printf '%s' "$WILL_ENCRYPT" | grep -i '^true' >/dev/null; then
     DO_ENC=$ENCRYPT
     if [ "$DO_ENC" -eq 0 ] && [ -t 0 ]; then
       echo "Device backup is NOT encrypted. MVT docs recommend encrypted backups (more artifacts)." >&2
@@ -998,8 +1022,9 @@ if [ "$SKIP_BACKUP" -eq 0 ]; then
   [ "$BACKUP_RC" -eq 0 ] || log WARN "the last backup attempt ended with rc=$BACKUP_RC; the backup may be incomplete, and the MVT results cover only what was copied"
   BKDIR="$BK/$UDID"
   if [ ! -f "$BKDIR/Manifest.plist" ]; then
-    # fall back to any single UDID-like subfolder containing a Manifest.plist
-    alt="$(find "$BK" -maxdepth 2 -name Manifest.plist -print -quit 2>/dev/null)"
+    # fall back to any single UDID-like subfolder containing a Manifest.plist, but never an
+    # abandoned earlier attempt (partial_attempt_N): that is not the backup this run made
+    alt="$(find "$BK" -maxdepth 2 -name Manifest.plist ! -path "$BK/partial_attempt_*" -print -quit 2>/dev/null)"
     [ -n "$alt" ] && BKDIR="$(dirname "$alt")"
   fi
   if [ "$STALLED" -eq 0 ] && [ -f "$BKDIR/Manifest.plist" ]; then
