@@ -15,7 +15,7 @@ Two Bash scripts that run a mobile-device acquisition and analysis workflow end 
 - `shellcheck` clean; both scripts pass `bash -n`.
 - Exercised end to end against mock `adb`, `androidqf`, `mvt-*` and `idevice*` tools, including the install prompts, save-location creation, missing-tool aborts, encrypted and unencrypted iOS backup paths and the iOS stall watchdog.
 - Written against MVT 2026.11.30, androidqf 1.8.3 and libimobiledevice 1.3.0 (man pages).
-- Not yet validated end to end on real devices with the current versions.
+- Tested end to end on physical Android and iOS devices. The Raspberry Pi setup (`pi_setup.sh`) is the only part not yet tested.
 
 A clean result is not proof that a device is clean. MVT only reports what matches its indicators and checks.
 
@@ -192,7 +192,7 @@ Notes:
 - ClamAV is deliberately not installed: its signature database typically needs far more memory than a 512 MB board has. The forensic scripts use it only if present.
 - With 512 MB of RAM, MVT analysis of a large iOS backup may run out of memory. Write large cases to external, encrypted storage, not the SD card.
 - Confirm the clock is synchronized (`timedatectl`) before each case; otherwise log timestamps will be wrong.
-- Not yet run on real Pi hardware.
+- Not yet tested on a physical Pi.
 
 ## Output
 
