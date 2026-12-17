@@ -22,7 +22,7 @@ A clean result is not proof that a device is clean. MVT only reports what matche
 ## Requirements
 
 - Linux with GNU coreutils, findutils and grep (the scripts use `find -print0`, `sort -z`, `stat -c`, `readlink -f`, `xargs -P`). Not tested or supported on macOS.
-- Bash 4+, Python 3, `sha256sum`.
+- Bash 4.4+ (older Bash aborts on empty arrays under `set -u`), Python 3, `sha256sum`.
 - **Android:** `adb`, `mvt` (provides `mvt-android`), `androidqf`. USB debugging enabled and the host key accepted on the device.
 - **iOS:** `idevice_id`, `ideviceinfo`, `idevicepair`, `idevicebackup2` (package `libimobiledevice-utils`), `usbmuxd`, `mvt` (provides `mvt-ios`). The device must be unlocked and trusted.
 - **Optional:** `yara`, `clamscan` (ClamAV), `unzip`, `file`, `apksigner`, `aapt`/`aapt2` (Android); `ideviceinstaller`, `pymobiledevice3` (iOS).

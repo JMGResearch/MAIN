@@ -346,19 +346,21 @@ def process_zimperium(repo: Path, b: Builder, rejects: Rejects):
             if key in BULK:
                 rows = csv.DictReader(text.splitlines(), delimiter="\t")
                 for r in rows:
-                    for kind, v in classify(r.get("sha256", ""), src, rejects):
+                    for kind, v in classify(r.get("sha256") or "", src, rejects):
                         b.add(t, camp, kind, v, note)
                 continue
             if key in COLUMNS or f.name == "network_indicators.csv":
                 rows = csv.DictReader(text.splitlines())
                 cols = COLUMNS.get(key, ["indicator"])
                 for r in rows:
-                    if f.name == "network_indicators.csv" and (r.get("type", "").strip() not in NET_TYPES_OK):
-                        if r.get("type", "").strip():
-                            rejects.add("network_indicators type not usable by MVT: " + r.get("type", "").strip(), src, r.get("indicator", ""))
+                    # csv.DictReader fills a short row's missing fields with None, so "or" guards each read
+                    rtype = (r.get("type") or "").strip()
+                    if f.name == "network_indicators.csv" and rtype not in NET_TYPES_OK:
+                        if rtype:
+                            rejects.add("network_indicators type not usable by MVT: " + rtype, src, r.get("indicator") or "")
                         continue
                     for c in cols:
-                        for kind, v in classify(r.get(c, "") or "", src, rejects):
+                        for kind, v in classify(r.get(c) or "", src, rejects):
                             b.add(t, camp, kind, v, note)
                 continue
             pkg = key in PACKAGE_FILES

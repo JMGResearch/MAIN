@@ -127,7 +127,7 @@ step_zram() {
   if [ ! -x "$ZRAMSWAP_BIN" ]; then
     warn "zram-tools is not installed; skipping zram"; FAILED+=("zram swap (zram-tools missing)"); return 0
   fi
-  if swapon --show=NAME --noheadings 2>/dev/null | grep -q '^/dev/zram'; then
+  if swapon --show=NAME --noheadings 2>/dev/null | grep '^/dev/zram' >/dev/null; then
     log "zram swap is already active; leaving it as it is"; DONE+=("zram swap (already active)"); return 0
   fi
   if [ -f "$ZRAM_CONF" ] && [ ! -f "$ZRAM_CONF.orig" ]; then run_priv cp -p "$ZRAM_CONF" "$ZRAM_CONF.orig"; fi
@@ -151,7 +151,7 @@ step_clock() {
 step_groups() {
   local u; u="$(id -un)"
   if ! getent group plugdev >/dev/null 2>&1; then warn "group plugdev does not exist; skipping"; SKIPPED+=("plugdev"); return 0; fi
-  if id -nG "$u" | tr ' ' '\n' | grep -qx plugdev; then log "$u is already in plugdev"; DONE+=("plugdev (already)"); return 0; fi
+  if id -nG "$u" | tr ' ' '\n' | grep -x plugdev >/dev/null; then log "$u is already in plugdev"; DONE+=("plugdev (already)"); return 0; fi
   ask_yn "Add $u to the plugdev group (needed for adb access to phones without sudo)?" \
     || { SKIPPED+=("plugdev"); return 0; }
   if run_priv usermod -aG plugdev "$u"; then
@@ -168,7 +168,7 @@ pipx_ready() {
   return 0
 }
 pipx_install_wheels_only() {  # name
-  if pipx list --short 2>/dev/null | grep -q "^$1 "; then log "$1 is already installed (pipx)"; DONE+=("$1 (already)"); return 0; fi
+  if pipx list --short 2>/dev/null | grep "^$1 " >/dev/null; then log "$1 is already installed (pipx)"; DONE+=("$1 (already)"); return 0; fi
   log "  -> pipx install $1 (prebuilt packages only; nothing is compiled)"
   if pipx install --pip-args="--only-binary=:all:" "$1"; then
     DONE+=("$1")
@@ -209,11 +209,11 @@ step_androidqf() {
   mkdir -p "$TOOLS_DIR" || { warn "cannot create $TOOLS_DIR"; FAILED+=("androidqf"); return 0; }
   log "  -> downloading checksums.txt and $asset from the mvt-project/androidqf $tag release"
   curl -fsSL -o "$TOOLS_DIR/checksums.txt" "$base/checksums.txt" || { FAILED+=("androidqf (checksums)"); return 0; }
-  if [ -f "$TOOLS_DIR/$asset" ] && ( cd "$TOOLS_DIR" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -qF "$asset: OK" ); then
+  if [ -f "$TOOLS_DIR/$asset" ] && ( cd "$TOOLS_DIR" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -F "$asset: OK" >/dev/null ); then
     log "  already downloaded and verified: $TOOLS_DIR/$asset"
   else
     curl -fsSL -o "$TOOLS_DIR/$asset" "$base/$asset" || { FAILED+=("androidqf (download)"); return 0; }
-    if ! ( cd "$TOOLS_DIR" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -qF "$asset: OK" ); then
+    if ! ( cd "$TOOLS_DIR" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -F "$asset: OK" >/dev/null ); then
       warn "checksum verification FAILED; removing the download"
       rm -f "$TOOLS_DIR/$asset"; FAILED+=("androidqf (checksum mismatch)"); return 0
     fi

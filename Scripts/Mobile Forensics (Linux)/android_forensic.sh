@@ -611,7 +611,7 @@ install_androidqf() {
   echo "  -> downloading $asset and checksums.txt from the mvt-project/androidqf $tag release" >&2
   curl -fsSL -o "$dest/$asset" "$base/$asset" || { echo "download failed" >&2; return 1; }
   curl -fsSL -o "$dest/checksums.txt" "$base/checksums.txt" || { echo "checksum download failed" >&2; return 1; }
-  if ! ( cd "$dest" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -qF "$asset: OK" ); then
+  if ! ( cd "$dest" && sha256sum -c --ignore-missing checksums.txt 2>&1 | grep -F "$asset: OK" >/dev/null ); then
     echo "Checksum verification FAILED; removing the download." >&2
     rm -f "$dest/$asset"
     return 1
@@ -892,7 +892,14 @@ else
 fi
 declare -a IOCARGS=()
 for f in "${EXTRA_IOCS[@]}"; do
-  if [ -f "$f" ]; then cp -p "$f" "$CASE/iocs/extra/"; IOCARGS+=(-i "$f"); else log WARN "IOC file not found: $f"; fi
+  if [ -f "$f" ]; then
+    # Two IOC files can share a name (from different folders); keep both copies in the case.
+    _dst="$CASE/iocs/extra/$(basename "$f")"
+    [ ! -e "$_dst" ] || _dst="$CASE/iocs/extra/${#IOCARGS[@]}_$(basename "$f")"
+    cp -p "$f" "$_dst"; IOCARGS+=(-i "$f")
+  else
+    log WARN "IOC file not found: $f"
+  fi
 done
 HASH_IOCS="$CASE/iocs/ioc_sha256.txt"
 : >"$HASH_IOCS"
@@ -916,7 +923,8 @@ for _h in "$HASH_IOCS_MD5" "$HASH_IOCS_SHA1"; do
   tr 'A-F' 'a-f' <"$_h" | LC_ALL=C sort -u >"$_h.tmp" && mv "$_h.tmp" "$_h"
 done
 log INFO "md5 IOCs loaded: $(wc -l <"$HASH_IOCS_MD5"); sha1 IOCs loaded: $(wc -l <"$HASH_IOCS_SHA1")"
-( cd "$CASE/iocs" && find . -type f ! -name 'ioc_sha256.txt' ! -name 'ioc_md5.txt' ! -name 'ioc_sha1.txt' -print0 | xargs -0 -r sha256sum ) >"$CASE/iocs/ioc_files.sha256" 2>/dev/null
+# The output file is created by the redirection before find runs, so it is excluded by name.
+( cd "$CASE/iocs" && find . -type f ! -name 'ioc_sha256.txt' ! -name 'ioc_md5.txt' ! -name 'ioc_sha1.txt' ! -name 'ioc_files.sha256' -print0 | xargs -0 -r sha256sum ) >"$CASE/iocs/ioc_files.sha256" 2>/dev/null
 
 # ----------------------------------------------------------- device select
 phase "device selection"
@@ -930,7 +938,7 @@ if [ -z "$SERIAL" ]; then
     *) die "multiple devices (${READY[*]}); pass --serial" ;;
   esac
 else
-  printf '%s\n' "${READY[@]}" | grep -qxF -- "$SERIAL" || die "serial $SERIAL not in ready list: ${READY[*]:-none}"
+  printf '%s\n' "${READY[@]}" | grep -xF -- "$SERIAL" >/dev/null || die "serial $SERIAL not in ready list: ${READY[*]:-none}"
 fi
 ADB=(adb -s "$SERIAL")
 echo "device_serial:  $SERIAL" >>"$CASE/case_info.txt"
@@ -1146,11 +1154,14 @@ run ls_hidden    "$FL/find_hidden_sdcard.txt"    timeout 1800 "${ADB[@]}" shell 
 run ls_exec      "$FL/find_exec_like_sdcard.txt" timeout 1800 "${ADB[@]}" shell "find /sdcard \( -name '*.apk' -o -name '*.dex' -o -name '*.jar' -o -name '*.so' -o -name '*.sh' -o -name '*.elf' \) 2>/dev/null"
 
 pull_one() {
-  local remote="$1" dest
-  dest="$PULL/$(printf '%s' "$1" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g')"
+  local remote="$1" dest name
+  name="$(printf '%s' "$1" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g')"
+  dest="$PULL/$name"
   mkdir -p "$dest"
   log INFO "pull $remote"
-  run "pull:$remote" "$dest.pull.log" "${ADB[@]}" pull -a "$remote" "$dest/"
+  # The adb log goes to logs/, not into files/pulled/: pulled_sha256.txt and the scans
+  # below must cover device data only.
+  run "pull:$remote" "$CASE/logs/pull_$name.log" "${ADB[@]}" pull -a "$remote" "$dest/"
 }
 case "$SDCARD_MODE" in
   full)     pull_one /sdcard ;;
@@ -1195,9 +1206,10 @@ fi
 # -------------------------------------------------------------------- MVT
 phase "MVT analysis"
 MV="$CASE/mvt"
-mvt-android check-androidqf --list-modules >"$MV/modules_androidqf.txt" 2>&1 </dev/null
-mvt-android check-bugreport --list-modules >"$MV/modules_bugreport.txt" 2>&1 </dev/null
-mvt-android check-backup --list-modules   >"$MV/modules_backup.txt"    2>&1 </dev/null
+# --list-modules still requires an existing path argument in MVT 2026.11.30; "$MV" only has to exist.
+mvt-android check-androidqf --list-modules "$MV" >"$MV/modules_androidqf.txt" 2>&1 </dev/null
+mvt-android check-bugreport --list-modules "$MV" >"$MV/modules_bugreport.txt" 2>&1 </dev/null
+mvt-android check-backup --list-modules "$MV"    >"$MV/modules_backup.txt"    2>&1 </dev/null
 
 if [ -n "$QF_TARGET" ]; then
   QFV=(); [ "$VT" -eq 1 ] && QFV=(-V -d "$VT_DELAY")
