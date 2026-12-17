@@ -166,7 +166,7 @@ python3 extra_iocs/build_extra_iocs.py --zimperium zimperium-ioc \
   --out extra_iocs
 ```
 
-`manual_sources.json` holds the values read from reports by hand. Re-check them against the original reports before relying on them. `build_report.txt` lists counts per campaign, duplicates and every rejected value with the reason.
+`manual_sources.json` holds the values read from reports by hand. Re-check them against the original reports before relying on them. `build_report.txt` lists counts per campaign, duplicates and every rejected value with the reason. An output file the build has no data for (for example `banking_fraud_phishing.stix2` when only `--manual` is given) is removed from `--out` if an earlier build left one, and the report says so.
 
 ## Raspberry Pi unit (optional)
 

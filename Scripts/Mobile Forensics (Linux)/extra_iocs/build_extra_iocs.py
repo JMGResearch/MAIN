@@ -413,7 +413,7 @@ def process_manual(path: Path, b: Builder, rejects: Rejects, ref_out: list):
     ref_out.append(json.dumps(data.get("reference_only", {}), indent=2))
 
 
-def write_report(path: Path, b: Builder, rejects: Rejects, files: dict, args, sha, day):
+def write_report(path: Path, b: Builder, rejects: Rejects, files: dict, args, sha, day, removed=()):
     L = []
     L.append("build_extra_iocs report")
     L.append(f"built:       {b.ts}")
@@ -423,7 +423,10 @@ def write_report(path: Path, b: Builder, rejects: Rejects, files: dict, args, sh
     L.append("OUTPUT FILES (indicators by kind)")
     for fn, tier in files.items():
         c = Counter(k for _, k, _, _ in b.rows[tier])
-        L.append(f"  {fn:34s} total={sum(c.values()):7d}  " + "  ".join(f"{k}={v}" for k, v in sorted(c.items())))
+        L.append(f"  {fn:34s} total={sum(c.values()):7d}  " + "  ".join(f"{k}={v}" for k, v in sorted(c.items()))
+                 + ("" if c else "(not written)"))
+    for fn in removed:
+        L.append(f"  removed {fn}: left over from an earlier build; this build has no data for it")
     L.append("")
     L.append("PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of another set here)")
     for camp in sorted(set(c for c, *_ in sum(b.rows.values(), []))):
@@ -474,13 +477,24 @@ def main():
         "optional/bulk_otp_stealer.stix2": "bulk",
     }
     (out / "optional").mkdir(exist_ok=True)
+    # An output this build has no data for is removed if an earlier build left one: otherwise
+    # --ioc-dir would keep loading stale indicators that build_report.txt no longer accounts for.
+    removed = []
     for fn, tier in files.items():
         if not b.rows[tier]:
+            if (out / fn).is_file():
+                (out / fn).unlink()
+                removed.append(fn)
             continue
         (out / fn).write_text(json.dumps(b.bundle(tier), separators=(",", ":")), encoding="utf-8")
     if ref:
         (out / "reference_only.txt").write_text("\n".join(ref) + "\n", encoding="utf-8")
-    write_report(out / "build_report.txt", b, rejects, files, args, sha, day)
+    elif (out / "reference_only.txt").is_file():
+        (out / "reference_only.txt").unlink()
+        removed.append("reference_only.txt")
+    for fn in removed:
+        print(f"removed {out / fn} (left over from an earlier build; no data for it in this one)", file=sys.stderr)
+    write_report(out / "build_report.txt", b, rejects, files, args, sha, day, removed)
     print(f"wrote {out}; see build_report.txt", file=sys.stderr)
 
 

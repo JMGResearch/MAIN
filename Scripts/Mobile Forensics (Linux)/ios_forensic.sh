@@ -327,7 +327,7 @@ stall_diag() {
   {
     echo "${4:-stall detected: $(ts)  (backup folder size unchanged for ${STALL_TIMEOUT}s)}"
     echo; echo "== host free space";            df -h "$BK" 2>&1
-    echo; echo "== backup folder size (bytes)"; du -sb "$2" 2>&1
+    echo; echo "== backup folder size, this attempt (bytes)"; backup_size "$2" 2>&1
     echo; echo "== 25 most recently written files (the path shows where it stopped)"
     find "$2" -type f -printf '%T+ %s %p\n' 2>/dev/null | sort -r | head -n 25
     echo; echo "== last 40 lines of the backup log"
@@ -353,6 +353,11 @@ wait_for_device() {
   return 1
 }
 
+# backup_size BDIR : bytes written by the current attempt. Earlier attempts kept as
+# partial_attempt_N and the stall_diag_N.txt files are left out, so the status line shows
+# this attempt only and writing diagnostics does not count as backup progress.
+backup_size() { du -sb --exclude='partial_attempt_*' --exclude='stall_diag_*' "$1" | cut -f1; }
+
 # backup_watched LABEL LOGFILE BDIR CMD... : run a backup in the background and
 # watch the backup folder. If its size does not change for STALL_TIMEOUT seconds
 # it is treated as stalled: diagnostics are saved and (after asking, if
@@ -363,13 +368,16 @@ backup_watched() {
   shift 3
   start=$(ts); STALLED=0; DROPPED=0
   mkdir -p "$(dirname "$out")"
-  PYTHONUNBUFFERED=1 "$@" >"$out" 2>&1 </dev/null &
+  # Bash starts background jobs with SIGINT ignored. The stall handling below stops the tool
+  # with SIGINT first (a clean stop), so the default action is restored for this job; without
+  # it a tool that keeps the default handler (pymobiledevice3) ignores the signal.
+  ( trap - INT; export PYTHONUNBUFFERED=1; exec "$@" ) >"$out" 2>&1 </dev/null &
   pid=$!
   changed=$(date +%s); t0="$changed"; prev_t="$changed"
   while kill -0 "$pid" 2>/dev/null; do
     for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null || break
-    size="$(du -sb "$bdir" 2>/dev/null | cut -f1)"
+    size="$(backup_size "$bdir" 2>/dev/null)"
     now=$(date +%s)
     # Status line. idevicebackup2 prints two kinds of bars: "NN% Finished" is the whole
     # backup; "NN% (x MB/y GB)" is only the file being transferred and can sit at 0%
@@ -410,8 +418,11 @@ backup_watched() {
       fi
       STALLED=1
       log WARN "backup stalled; stopping it"
-      kill -INT "$pid" 2>/dev/null; sleep 15
-      kill -TERM "$pid" 2>/dev/null; sleep 5
+      # up to 15 s for a clean stop, then 5 s after TERM; stop waiting once the tool is gone
+      kill -INT "$pid" 2>/dev/null
+      for _ in {1..15}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+      kill -TERM "$pid" 2>/dev/null
+      for _ in {1..5}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
       kill -KILL "$pid" 2>/dev/null
       break
     fi
@@ -881,16 +892,19 @@ phase "installed apps and profiles"
 AP="$CASE/apps"; PR="$CASE/profiles"
 if have ideviceinstaller; then
   QUIET_FAIL=1
+  # ideviceinstaller 1.1.x takes "-l -o OPTION"; 1.2.0 replaced that with subcommands
+  # ("list --all|--user [--xml]", "list-archives"). The first call decides the form for all four.
   if run apps_all "$AP/apps_all.txt" ideviceinstaller -u "$UDID" -l -o list_all; then
-    :
+    run apps_all_xml  "$AP/apps_all.xml"      ideviceinstaller -u "$UDID" -l -o list_all -o xml
+    run apps_user     "$AP/apps_user.txt"     ideviceinstaller -u "$UDID" -l -o list_user
+    run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" --list-archives
   else
-    # newer ideviceinstaller uses subcommands
     unset 'FAILED[${#FAILED[@]}-1]' 2>/dev/null
-    run apps_all_alt "$AP/apps_all.txt" ideviceinstaller -u "$UDID" list --all
+    run apps_all_alt  "$AP/apps_all.txt"      ideviceinstaller -u "$UDID" list --all
+    run apps_all_xml  "$AP/apps_all.xml"      ideviceinstaller -u "$UDID" list --all --xml
+    run apps_user     "$AP/apps_user.txt"     ideviceinstaller -u "$UDID" list --user
+    run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" list-archives
   fi
-  run apps_all_xml "$AP/apps_all.xml" ideviceinstaller -u "$UDID" -l -o list_all -o xml
-  run apps_user    "$AP/apps_user.txt" ideviceinstaller -u "$UDID" -l -o list_user
-  run apps_archived "$AP/apps_archived.txt" ideviceinstaller -u "$UDID" --list-archives
   QUIET_FAIL=0
 fi
 have pymobiledevice3 && run apps_pmd3 "$AP/apps_pymobiledevice3.txt" pymobiledevice3 apps list
@@ -937,7 +951,7 @@ BK="$CASE/backup"
 BKDIR=""
 CHECK_TARGET=""
 if [ "$SKIP_BACKUP" -eq 0 ]; then
-  phase "backup (idevicebackup2)"
+  phase "backup ($BACKUP_TOOL)"
   WILL_ENCRYPT="$(ideviceinfo -u "$UDID" -q com.apple.mobile.backup -k WillEncrypt 2>/dev/null | tr -d '\r' | head -1)"
   echo "backup_will_encrypt: ${WILL_ENCRYPT:-unknown}" >>"$CASE/case_info.txt"
   if ! printf '%s' "$WILL_ENCRYPT" | grep -i '^true' >/dev/null; then
