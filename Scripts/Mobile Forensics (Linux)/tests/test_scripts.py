@@ -1,10 +1,20 @@
 """The acquisition scripts: syntax, shellcheck, and full runs against mock device tools.
 
-The mocks (tests/mocks/mockdev.py) answer like adb / libimobiledevice / pymobiledevice3 / MVT from a
-synthetic case folder, so both scripts run end to end - collection, YARA, analysis, manifest - without
-a phone, network or root."""
+The mocks (tests/mocks/mockdev.py) answer like adb / libimobiledevice / pymobiledevice3 / androidqf /
+MVT from a synthetic case folder, so both scripts run end to end - collection, YARA, analysis,
+manifest - without a phone, network or root.
+
+RealMvtTests run the same scripts with the real mvt-android and mvt-ios in place of the MVT mock, so
+MVT parses the bugreport, the adb backup, the androidqf acquisition and the iOS backup and its alerts
+reach the analyzer. They need MVT: set MFA_REAL_MVT_BIN to the folder holding mvt-android and mvt-ios
+(for example a virtualenv's bin), or have them on PATH. Without MVT they are skipped, unless
+MFA_REQUIRE_REAL_MVT=1 (as in CI), which turns the skip into a failure. MVT runs with network access
+off and its data and settings folders in the test's temporary folder.
+"""
+import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +30,27 @@ MOCK_TOOLS = ("adb", "mvt-android", "mvt-ios", "idevice_id", "ideviceinfo", "ide
               "ideviceinstaller", "ideviceprovision", "idevicecrashreport", "idevicesyslog", "idevicediagnostics",
               "idevicedate", "pymobiledevice3")
 UDID = "00008110-001234567890801E"
+MVT_BANNER = "MVT - Mobile Verification Toolkit"
+
+
+def real_mvt_bin() -> str:
+    """Folder with the real mvt-android and mvt-ios, or ''."""
+    d = os.environ.get("MFA_REAL_MVT_BIN", "")
+    if not d:
+        w = shutil.which("mvt-android")
+        d = os.path.dirname(w) if w else ""
+    if d and all(os.access(os.path.join(d, t), os.X_OK) for t in ("mvt-android", "mvt-ios")):
+        return os.path.abspath(d)
+    return ""
+
+
+def mvt_alerts(case: str, check: str, fn: str):
+    """Alerts in mvt/<check>/<fn> ([] if MVT wrote no such file)."""
+    p = os.path.join(case, "mvt", check, fn)
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 @unittest.skipUnless(BASH, "bash is not installed")
@@ -50,14 +81,23 @@ class SyntaxTests(unittest.TestCase):
 
 
 @unittest.skipUnless(BASH and shutil.which("timeout") and shutil.which("sha256sum"), "needs bash, timeout, sha256sum")
-class EndToEndTests(helpers.TempCase):
+class ScriptRuns(helpers.TempCase):
+    """Runs the scripts with every device tool mocked; MVT_BIN, when set, supplies the real MVT."""
+    MVT_BIN = ""
+
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.bin = os.path.join(cls.tmp, "bin")
         os.makedirs(cls.bin)
         for t in MOCK_TOOLS:
-            os.symlink(MOCK, os.path.join(cls.bin, t))
+            real = cls.MVT_BIN and t in ("mvt-android", "mvt-ios")
+            os.symlink(os.path.join(cls.MVT_BIN, t) if real else MOCK, os.path.join(cls.bin, t))
+        # the script resolves the androidqf path with readlink -f, so the stand-in is a wrapper, not a symlink
+        cls.androidqf = os.path.join(cls.bin, "androidqf")
+        with open(cls.androidqf, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\nMOCK_TOOL=androidqf exec %s %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(MOCK)))
+        os.chmod(cls.androidqf, 0o755)
         # python3 on PATH must be the interpreter running the tests (the scripts call "python3")
         os.symlink(sys.executable, os.path.join(cls.bin, "python3"))
         os.chmod(MOCK, 0o755)
@@ -72,8 +112,11 @@ class EndToEndTests(helpers.TempCase):
         unhandled = os.path.join(self.tmp, "unhandled_%s.log" % case_id)
         env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
                    MOCK_DEVICE=os.path.join(self.dev, device), MOCK_ID=mock_id, MOCK_UNHANDLED=unhandled)
-        for k in ("ANDROIDQF", "MVT_DATA_FOLDER", "MVT_VT_API_KEY", "VT_API_KEY"):
+        for k in ("ANDROIDQF", "MVT_DATA_FOLDER", "MVT_CONFIG_FOLDER", "MVT_VT_API_KEY", "VT_API_KEY", "MOCK_TOOL"):
             env.pop(k, None)
+        if self.MVT_BIN:
+            env.update(MVT_NETWORK_ACCESS_ALLOWED="false", MVT_DATA_FOLDER=os.path.join(self.tmp, "mvt", "data"),
+                       MVT_CONFIG_FOLDER=os.path.join(self.tmp, "mvt", "config"))
         p = subprocess.run([BASH, script, "-c", case_id, "-o", out, "--offline"] + list(args), env=env,
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            universal_newlines=True, timeout=900)
@@ -97,15 +140,23 @@ class EndToEndTests(helpers.TempCase):
         self.assertIn("analyzer:       forensic_analyzer", info)
         return helpers.load_result(os.path.join(case, "analysis"))
 
+
+class EndToEndTests(ScriptRuns):
     def test_android_infected(self):
         ioc = os.path.join(self.dev, "android_inf", "iocs", "test_indicators.stix2")
         rc, log, case, unknown = self.run_script(SCRIPTS[0], "a_inf", "android_inf", "TEST0001",
-                                                 "--skip-androidqf", "--skip-backup", "--apks", "3p", "-i", ioc,
+                                                 "--androidqf", self.androidqf, "--apks", "3p", "-i", ioc,
                                                  "--note", "test run")
         r = self.check_case(rc, log, case, unknown)
         rules = helpers.rules_of(r)
         for want in ("AND-IOC-PACKAGE", "AND-IOC-APKHASH", "AND-IOC-PROCESS", "APK-FAM-MSF", "AND-PROC-NETCAT", "AND-APP-RISK"):
             self.assertIn(want, rules)
+        # androidqf ran, its output was found and handed to MVT, and the adb backup was taken
+        for rel in ("androidqf/acquisition.json", "androidqf/packages.json", "backup/backup.ab",
+                    "mvt/androidqf/command.log", "mvt/backup/command.log", "mvt/bugreport/command.log"):
+            self.assertTrue(os.path.isfile(os.path.join(case, rel)), rel)
+        with open(os.path.join(case, "case_info.txt"), encoding="utf-8") as fh:
+            self.assertIn("v0.0.0-mock", fh.read())
         if shutil.which("yara"):
             self.assertIn("SCAN-YARA", rules)
             self.assertTrue(os.path.isfile(os.path.join(case, "scans", "yara_mobile_threats.yar.txt")))
@@ -153,6 +204,92 @@ class EndToEndTests(helpers.TempCase):
         self.check_case(rc, log, case2, unknown)
         with open(os.path.join(case2, "analysis", "findings.json"), encoding="utf-8") as fh:
             self.assertIn("baseline", json.load(fh))
+
+
+class RealMvtTests(ScriptRuns):
+    """Both scripts with the real MVT (see the module docstring)."""
+    MVT_BIN = real_mvt_bin()
+
+    @classmethod
+    def setUpClass(cls):
+        if not cls.MVT_BIN:
+            if os.environ.get("MFA_REQUIRE_REAL_MVT") == "1":
+                raise AssertionError("MFA_REQUIRE_REAL_MVT=1 but no mvt-android/mvt-ios found (set MFA_REAL_MVT_BIN)")
+            raise unittest.SkipTest("real MVT not installed (set MFA_REAL_MVT_BIN to run these)")
+        super().setUpClass()
+
+    def assert_real_mvt_ran(self, case, checks):
+        for check in checks:
+            with self.subTest(check=check):
+                self.assertTrue(os.path.isfile(os.path.join(case, "mvt", check, "command.log")), check)
+                logs = glob.glob(os.path.join(case, "logs", "mvt_check_%s*.log" % check))
+                self.assertTrue(logs, check)
+                with open(logs[0], encoding="utf-8", errors="replace") as fh:
+                    self.assertIn(MVT_BANNER, fh.read())
+
+    def ioc_values(self, alerts, level=None):
+        return {(a.get("matched_indicator") or {}).get("value") for a in alerts
+                if a.get("matched_indicator") and (level is None or a.get("level") == level)}
+
+    def mvt_findings(self, r):
+        return [f for f in r["findings"] if f["rule"].startswith("MVT-")]
+
+    def test_android_infected_real_mvt(self):
+        ioc = os.path.join(self.dev, "android_inf", "iocs", "test_indicators.stix2")
+        rc, log, case, unknown = self.run_script(SCRIPTS[0], "ra_inf", "android_inf", "TEST0001",
+                                                 "--androidqf", self.androidqf, "--apks", "3p", "-i", ioc)
+        r = self.check_case(rc, log, case, unknown)
+        self.assert_real_mvt_ran(case, ("bugreport", "backup", "androidqf"))
+        # MVT's own indicator matches in each data source
+        self.assertIn(F.C2_DOMAIN, self.ioc_values(mvt_alerts(case, "backup", "sms_detected.json"), "CRITICAL"))
+        self.assertIn(F.RAT_PKG, self.ioc_values(mvt_alerts(case, "bugreport", "dumpsys_packages_detected.json"), "CRITICAL"))
+        qf = self.ioc_values(mvt_alerts(case, "androidqf", "aqf_packages_detected.json"), "CRITICAL")
+        self.assertIn(F.RAT_PKG, qf)
+        self.assertIn("frida-server", self.ioc_values(mvt_alerts(case, "androidqf", "aqf_processes_detected.json")))
+        # the analyzer keeps MVT's indicator matches and heuristics apart
+        found = self.mvt_findings(r)
+        detected = [f for f in found if f["rule"] == "MVT-DETECTED"]
+        self.assertTrue(detected)
+        self.assertTrue(all(f["severity"] == "CRITICAL" for f in detected))
+        self.assertTrue(any("mvt/backup/sms_detected.json" in e["file"] for f in detected for e in f["evidence"]))
+        heur = [f for f in found if f["rule"] == "MVT-ALERT"]
+        self.assertTrue(any("com.topjohnwu.magisk" in f["title"] + f["detail"] and f["severity"] == "MEDIUM" for f in heur))
+        self.assertFalse(any("com.topjohnwu.magisk" in f["detail"] for f in detected))
+        cov = {c["area"]: c["status"] for c in r["coverage"]}
+        for check in ("bugreport", "backup", "androidqf"):
+            self.assertEqual(cov.get("MVT check-%s" % check), "ok", cov)
+
+    def test_android_clean_real_mvt(self):
+        rc, log, case, unknown = self.run_script(SCRIPTS[0], "ra_clean", "android_clean", "TEST0001",
+                                                 "--androidqf", self.androidqf, "--skip-bugreport", "--no-builtin-yara")
+        r = self.check_case(rc, log, case, unknown)
+        self.assert_real_mvt_ran(case, ("backup", "androidqf"))
+        for d, _dirs, files in os.walk(os.path.join(case, "mvt")):
+            for fn in files:
+                if fn.endswith("_detected.json"):
+                    with open(os.path.join(d, fn), encoding="utf-8") as fh:
+                        self.assertFalse([a for a in json.load(fh) if a.get("matched_indicator")], fn)
+        self.assertFalse([f for f in self.mvt_findings(r) if f["rule"] == "MVT-DETECTED"])
+        self.assertEqual(helpers.rules_of(r, "HIGH"), set())
+
+    def test_ios_infected_real_mvt(self):
+        ioc = os.path.join(self.dev, "ios_inf", "iocs", "test_indicators.stix2")
+        rc, log, case, unknown = self.run_script(SCRIPTS[1], "ri_inf", "ios_inf", UDID, "--syslog-seconds", "1",
+                                                 "--sysdiagnose", "-i", ioc)
+        r = self.check_case(rc, log, case, unknown)
+        self.assert_real_mvt_ran(case, ("backup", "sysdiagnose"))
+        self.assertIn(F.C2_DOMAIN, self.ioc_values(mvt_alerts(case, "backup", "sms_detected.json"), "CRITICAL"))
+        self.assertIn(F.PROFILE_UUID, self.ioc_values(mvt_alerts(case, "backup", "configuration_profiles_detected.json"), "CRITICAL"))
+        self.assertIn(F.C2_DOMAIN, self.ioc_values(mvt_alerts(case, "backup", "manifest_detected.json"), "HIGH"))
+        detected = {(f["subject"], f["severity"]) for f in self.mvt_findings(r) if f["rule"] == "MVT-DETECTED"}
+        self.assertIn(("sms", "CRITICAL"), detected)
+        self.assertIn(("configuration_profiles", "CRITICAL"), detected)
+        self.assertIn(("manifest", "HIGH"), detected)
+        # the analyzer's own check of the profile in the backup agrees with MVT
+        self.assertIn(F.PROFILE_UUID.lower(), {f["subject"].lower() for f in r["findings"] if f["rule"] == "IOS-IOC-PROFILE"})
+        cov = {c["area"]: c["status"] for c in r["coverage"]}
+        self.assertEqual(cov.get("MVT check-backup"), "ok", cov)
+        self.assertNotEqual(cov.get("MVT check-sysdiagnose"), "missing", cov)
 
 
 if __name__ == "__main__":

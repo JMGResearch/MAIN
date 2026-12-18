@@ -273,10 +273,12 @@ class IOSAnalyzer:
                 name = md.get("PayloadDisplayName", pid)
                 org = md.get("PayloadOrganization", "")
                 profiles.append("%s (%s%s)" % (name, pid, ", " + org if org else ""))
-                refs = ctx.iocs.match_exact("profile_id", str(pid))
-                if refs:
-                    self.f.add("IOS-IOC-PROFILE", ctx.ioc_severity(refs), C_IOC, "Configuration profile matches a known-bad identifier: %s" % pid,
-                               "Indicator source: %s." % "; ".join(refs), subject=str(pid), evidence=[ctx.ev(rel, 0, str(pid))])
+                # MVT's profile indicators are payload UUIDs; others name the identifier
+                for val in (str(pid), str(md.get("PayloadUUID") or "")):
+                    refs = ctx.iocs.match_exact("profile_id", val)
+                    if refs:
+                        self.f.add("IOS-IOC-PROFILE", ctx.ioc_severity(refs), C_IOC, "Configuration profile matches a known-bad identifier: %s" % val,
+                                   "Profile %s; indicator source: %s." % (pid, "; ".join(refs)), subject=val, evidence=[ctx.ev(rel, 0, val)])
                 if md.get("PayloadRemovalDisallowed") in (True, "true"):
                     self.f.add("IOS-PROFILE-LOCKED", "MEDIUM", C_SPY, "Configuration profile cannot be removed: %s" % sanitize(name, 80),
                                "Profile %s%s is marked as not removable by the user." % (pid, " from " + sanitize(org, 80) if org else ""),
@@ -309,6 +311,13 @@ class IOSAnalyzer:
         if not isinstance(pl, dict):
             return
         name = sanitize(pl.get("PayloadDisplayName", pl.get("PayloadIdentifier", "?")), 80)
+        for key in ("PayloadUUID", "PayloadIdentifier"):
+            val = pl.get(key)
+            refs = self.ctx.iocs.match_exact("profile_id", val) if isinstance(val, str) else None
+            if refs:
+                self.f.add("IOS-IOC-PROFILE", self.ctx.ioc_severity(refs), C_IOC, "Configuration profile matches a known-bad identifier: %s" % val,
+                           "Profile '%s' (%s %s); indicator source: %s." % (name, key, val, "; ".join(refs)), subject=val,
+                           evidence=[self.ctx.ev(rel, 0, val)])
         content = pl.get("PayloadContent") if isinstance(pl.get("PayloadContent"), list) else []
         for p in content:
             if not isinstance(p, dict):

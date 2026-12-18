@@ -1,5 +1,7 @@
 # Tests for Scripts/Mobile Forensics (Linux): analyzer unit tests, bundled YARA rules, shellcheck,
 # and full runs of both acquisition scripts against mock device tools (no phone, no network).
+# The Python 3.12 job also runs both scripts with the real MVT (pinned below; MVT needs Python 3.11+);
+# androidqf is a stand-in that copies a synthetic acquisition (tests/mocks/mockdev.py).
 # Runs on pull requests that touch that folder, or by hand (Actions > mobile-forensics > Run workflow).
 name: mobile-forensics
 
@@ -12,6 +14,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  MVT_VERSION: "2026.12.17"
 
 jobs:
   test:
@@ -34,6 +39,18 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Install yara and shellcheck
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends yara shellcheck file
+      - name: Install the real MVT (own virtualenv)
+        if: matrix.python == '3.12'
+        env:
+          MVT_NETWORK_ACCESS_ALLOWED: "false"
+        run: |
+          python -m venv "$RUNNER_TEMP/mvt"
+          "$RUNNER_TEMP/mvt/bin/python" -m pip install --quiet "mvt==$MVT_VERSION"
+          "$RUNNER_TEMP/mvt/bin/mvt-android" version | grep -F "Version: $MVT_VERSION"
+          "$RUNNER_TEMP/mvt/bin/mvt-ios" version | grep -F "Version: $MVT_VERSION"
+          # test_scripts.RealMvtTests run with this MVT, and fail rather than skip if it is missing
+          echo "MFA_REAL_MVT_BIN=$RUNNER_TEMP/mvt/bin" >> "$GITHUB_ENV"
+          echo "MFA_REQUIRE_REAL_MVT=1" >> "$GITHUB_ENV"
       - name: Unit and end-to-end tests
         run: python -m unittest discover -s tests -t tests -v
       - name: Python 3.8 compatibility

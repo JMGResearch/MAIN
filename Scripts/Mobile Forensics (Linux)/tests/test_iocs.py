@@ -18,7 +18,7 @@ class IocTests(unittest.TestCase):
             ("domain-name:value", "evil-c2.top"), ("ipv4-addr:value", "198.51.100.23"), ("app:id", "com.Bad.App"),
             ("url:value", "https://api.telegram.org/bot123:ABC/sendMessage"), ("domain-name:value", "api.telegram.org"),
             ("file:hashes.sha256", "a" * 64), ("file:hashes.md5", "b" * 32), ("process:name", "bh"),
-            ("email-addr:value", "Ops@Evil-C2.top")])
+            ("email-addr:value", "Ops@Evil-C2.top"), ("configuration-profile:id", "8E0A4F4C-6C2B-4C49-9C1E-3F5A2B7D9E10")])
         with open(cls.stix, "w", encoding="utf-8") as fh:
             json.dump(bundle, fh)
         cls.s = I.IOCSet()
@@ -54,6 +54,9 @@ class IocTests(unittest.TestCase):
         self.assertIsNotNone(self.s.match_exact("app_id", "com.bad.app"))
         self.assertIsNotNone(self.s.match_exact("process", "bh"))
         self.assertIsNone(self.s.match_exact("process", "bhx"))
+        # profile UUIDs are written in either letter case
+        self.assertIsNotNone(self.s.match_exact("profile_id", "8e0a4f4c-6c2b-4c49-9c1e-3f5a2b7d9e10"))
+        self.assertIsNotNone(self.s.match_exact("profile_id", "8E0A4F4C-6C2B-4C49-9C1E-3F5A2B7D9E10"))
 
     def test_refang_and_text_lists(self):
         p = os.path.join(self.tmp, "list.txt")
