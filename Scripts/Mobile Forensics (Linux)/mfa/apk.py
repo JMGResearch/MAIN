@@ -16,7 +16,7 @@ import zlib
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import der
-from .util import MiB, sanitize
+from .util import MiB, md5_ident, sanitize, sha1_ident
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
@@ -851,7 +851,7 @@ _AOSP_TEST_SUBJECT = {("CN", "Android"), ("O", "Android"), ("OU", "Android"), ("
 
 def analyze_apk(path: str, max_dex_bytes: int = 96 * MiB) -> ApkReport:
     rep = ApkReport(path)
-    h256, h1, h5 = hashlib.sha256(), hashlib.sha1(), hashlib.md5()
+    h256, h1, h5 = hashlib.sha256(), sha1_ident(), md5_ident()
     with open(path, "rb") as fh:
         while True:
             chunk = fh.read(MiB)

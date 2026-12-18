@@ -6,6 +6,8 @@ import datetime as dt
 import hashlib
 from typing import Dict, List, Optional, Tuple
 
+from .util import md5_ident, sha1_ident
+
 
 class DerError(ValueError):
     pass
@@ -156,8 +158,8 @@ def parse_certificate(der: bytes) -> Dict[str, object]:
     """Subject, issuer, validity, serial and fingerprints of one X.509 certificate."""
     info: Dict[str, object] = {
         "sha256": hashlib.sha256(der).hexdigest(),
-        "sha1": hashlib.sha1(der).hexdigest(),
-        "md5": hashlib.md5(der).hexdigest(),
+        "sha1": sha1_ident(der).hexdigest(),
+        "md5": md5_ident(der).hexdigest(),
     }
     tag, vs, ve, _ = read_tlv(der, 0)
     if tag != 0x30:
