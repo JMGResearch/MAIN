@@ -2,13 +2,18 @@
 
 Built 2026-12-13 by `build_extra_iocs.py`. The Recorded Future and Google entries were added on 2026-12-14 with the same fixed build timestamp, so the diff shows only the added indicators. Everything fetched was treated as untrusted text: parsed, never executed.
 
+Amended 2026-12-18 (no new indicators):
+
+- `manual_sources.json` used the key `url` twice in the Lookout and NCSC BADBAZAAR entries. JSON keeps the last value, so the report address was replaced by the indicator URLs and the two malware objects in `nation_state_spyware.stix2` cited a list of malicious URLs as their source. The indicator lists are now under `urls`, the builder rejects duplicate keys and malformed entries, and the two `external_references`/`description` fields point to the reports again. The indicators themselves are unchanged.
+- `api.telegram.org` was removed as a bare domain from `banking_fraud_phishing.stix2` (7,075 to 7,074). It is the public Telegram Bot API host, so it matched every phone with a Telegram bot client or a legitimate bot integration. The specific bot-file URLs from the same source are kept, and the builder's shared-host list now includes it and other shared Telegram, Discord and IP-lookup hosts.
+
 ## What is in each file
 
 | File | Contents | Indicators |
 |---|---|---|
 | `nation_state_spyware.stix2` | Zimperium DoNot, Lazarus, Coruna/DarkSword folders; Lookout ProSpy; NCSC MOONSHINE and BADBAZAAR; Recorded Future Intellexa Iraq (4 domains, 4 IPs); Google GTIG Intellexa (2 SHA-256 hashes, 1 file path) | 448 |
 | `rat_trojan_stealer.stix2` | Zimperium RAT, spyware and stealer folders; DomainTools BTMOB lure via ThreatCluster | 7,416 |
-| `banking_fraud_phishing.stix2` | Zimperium banking, fraud, phishing, adware folders | 7,075 |
+| `banking_fraud_phishing.stix2` | Zimperium banking, fraud, phishing, adware folders | 7,074 |
 | `optional/watchlist_package_names.stix2` | NCSC Appendix B package names (many are also real apps) | 73 |
 | `optional/bulk_otp_stealer.stix2` | Zimperium OTP-Stealer sample hashes (SHA-256 only); not committed (about 49 MiB), rebuild with the script | 106,025 |
 

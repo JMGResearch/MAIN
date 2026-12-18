@@ -20,6 +20,12 @@
 # indicator matching); review the archive by hand.
 # Full-filesystem dumps (mvt-ios check-fs) need a separate acquisition method.
 #
+# After acquisition, forensic_analyzer.py (next to this script, Python 3.8+
+# standard library only) checks the case for spyware, stalkerware, MDM/profile
+# abuse, jailbreak traces and known-bad indicators and writes analysis/
+# (report.html, findings.txt/json, apps.csv, timeline.csv). The YARA rules
+# bundled in rules/mobile_threats.yar are used whenever yara is installed.
+#
 # Requires Linux with GNU coreutils/findutils/grep (find -print0, stat, xargs -P).
 # No install locations or usernames are assumed; tools come from PATH.
 #
@@ -29,7 +35,7 @@
 set -uo pipefail
 umask 077
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="2.0.0"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
@@ -58,6 +64,15 @@ OK_RC=0
 FINALIZED=0
 MAINLOG=/dev/null
 CMDLOG=/dev/null
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+ANALYZER="$SCRIPT_DIR/forensic_analyzer.py"
+BUILTIN_YARA="$SCRIPT_DIR/rules/mobile_threats.yar"
+USE_BUILTIN_YARA=1
+SKIP_ANALYSIS=0
+BUNDLED_IOCS=1
+BASELINE=""
+CASE_NOTE=""
 
 usage() {
   cat <<'EOF'
@@ -69,7 +84,9 @@ Usage: ios_forensic.sh [options]
   -o, --out DIR           Output root (default: asks interactively; ./cases if non-interactive)
   -i, --ioc FILE          Extra STIX2 IOC file (repeatable)
       --ioc-dir DIR       Load every *.stix2 directly inside DIR as extra IOCs (repeatable)
-  -y, --yara PATH         YARA rules file or directory (repeatable)
+  -y, --yara PATH         Extra YARA rules file or directory (repeatable). The bundled
+                          rules/mobile_threats.yar are used too, unless --no-builtin-yara
+      --no-builtin-yara   Do not use the bundled YARA rules
       --syslog-seconds N  Live syslog capture length (default 60, 0 = skip)
       --sysdiagnose       Capture a sysdiagnose via pymobiledevice3 (you trigger it
                           on the device: Power + Vol Up + Vol Down briefly) and
@@ -84,6 +101,11 @@ Usage: ios_forensic.sh [options]
       --offline           Do not run "mvt-ios download-iocs"
       --archive           Create <case>.tar.gz + .sha256 next to the case folder
       --no-lock           Do not chmod -R a-w the case folder at the end
+      --skip-analysis     Do not run forensic_analyzer.py on the case at the end
+      --baseline PATH     Earlier case (or its analysis/ folder) of the same device: the
+                          analysis lists what is new since then (apps, profiles, findings)
+      --no-bundled-iocs   The analysis uses only the case's IOCs, not extra_iocs/*.stix2
+      --note TEXT         Free-text note recorded in case_info.txt (authority, reason...)
       --auto-install      Install missing tools without asking (apt packages, pipx)
       --backup-tool T     idevicebackup2 (default) or pymobiledevice3
       --backup-debug      Run idevicebackup2 with -d (protocol debug log in logs/)
@@ -107,6 +129,11 @@ while [ $# -gt 0 ]; do
     -i|--ioc)             EXTRA_IOCS+=("${2:?}"); shift 2 ;;
     --ioc-dir)            IOC_DIRS+=("${2:?}"); shift 2 ;;
     -y|--yara)            YARA_RULES+=("${2:?}"); shift 2 ;;
+    --no-builtin-yara)    USE_BUILTIN_YARA=0; shift ;;
+    --skip-analysis)      SKIP_ANALYSIS=1; shift ;;
+    --baseline)           BASELINE="${2:?}"; shift 2 ;;
+    --no-bundled-iocs)    BUNDLED_IOCS=0; shift ;;
+    --note)               CASE_NOTE="${2?}"; shift 2 ;;
     --syslog-seconds)     SYSLOG_SECONDS="${2:?}"; shift 2 ;;
     --sysdiagnose)        SYSDIAGNOSE=1; shift ;;
     --encrypt-backup)     ENCRYPT=1; shift ;;
@@ -126,6 +153,14 @@ done
 case "$BACKUP_TOOL" in idevicebackup2|pymobiledevice3) ;; *) echo "bad --backup-tool" >&2; exit 2 ;; esac
 case "$STALL_TIMEOUT" in ''|*[!0-9]*) echo "bad --stall-timeout" >&2; exit 2 ;; esac
 case "$SYSLOG_SECONDS" in ''|*[!0-9]*) echo "bad --syslog-seconds" >&2; exit 2 ;; esac
+if [ -n "$BASELINE" ]; then
+  [ -e "$BASELINE" ] || { echo "--baseline: not found: $BASELINE" >&2; exit 2; }
+  BASELINE="$(readlink -f "$BASELINE")"
+fi
+case "$CASE_NOTE" in *[[:cntrl:]]*) echo "--note: control characters are not allowed" >&2; exit 2 ;; esac
+for r in "${YARA_RULES[@]}"; do
+  [ -e "$r" ] || { echo "--yara: not found: $r" >&2; exit 2; }
+done
 for d in "${IOC_DIRS[@]}"; do
   [ -d "$d" ] || { echo "--ioc-dir: not a folder: $d" >&2; exit 2; }
   mapfile -t _found < <(find "$d" -maxdepth 1 -type f -name '*.stix2' 2>/dev/null | LC_ALL=C sort)
@@ -609,7 +644,8 @@ printf 'start_utc\tend_utc\trc\tlabel\tcommand\n' >"$CMDLOG"
 # ------------------------------------------------------------- finalizing
 summarize_findings() {
   local out="$CASE/FINDINGS.txt"
-  YARA_RULES_GIVEN="${#YARA_RULES[@]}" python3 - "$CASE" >"$out" 2>&1 <<'PY'
+  YARA_RULES_GIVEN="${#YARA_RULES[@]}" YARA_BUILTIN="$USE_BUILTIN_YARA" SKIP_ANALYSIS="$SKIP_ANALYSIS" \
+    python3 -I - "$CASE" >"$out" 2>&1 <<'PY'
 import json, os, sys
 case = sys.argv[1]
 mvt = os.path.join(case, "mvt")
@@ -626,6 +662,33 @@ if os.path.isfile(ci):
             if rc != "0":
                 print("ATTENTION\tBACKUP INCOMPLETE (exit code %s): a clean MVT result below does not clear the device" % rc)
                 print("-" * 60)
+# Heuristic analysis (forensic_analyzer.py): it reads everything below and ranks it.
+fj = os.path.join(case, "analysis", "findings.json")
+print("Heuristic analysis (analysis/report.html, analysis/findings.txt)")
+print("-" * 60)
+if os.path.isfile(fj):
+    try:
+        res = json.load(open(fj, encoding="utf-8"))
+        c = res.get("counts", {})
+        print("VERDICT: %s" % res.get("verdict", "?"))
+        print("counts:  " + " ".join("%s=%s" % (k, c.get(k, 0)) for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")))
+        shown = 0
+        for f in res.get("findings", []):
+            if f.get("severity") in ("CRITICAL", "HIGH", "MEDIUM") and shown < 60:
+                print("  [%s] %s" % (f.get("severity"), f.get("title")))
+                shown += 1
+        gaps = [cv for cv in res.get("coverage", []) if cv.get("status") in ("missing", "partial")]
+        if gaps:
+            print("coverage gaps (checks that could not run fully): %d (see analysis/findings.txt)" % len(gaps))
+        if res.get("errors"):
+            print("ATTENTION\tthe analyzer hit %d internal error(s); those checks are incomplete (analysis/findings.txt)" % len(res["errors"]))
+    except Exception as e:
+        print("ATTENTION\tanalysis/findings.json unreadable (%s)" % e)
+elif os.environ.get("SKIP_ANALYSIS") == "1":
+    print("not run (--skip-analysis); run later:  python3 forensic_analyzer.py analyze <case> --out <folder outside the case>")
+else:
+    print("ATTENTION\tanalysis/findings.json missing: the analyzer did not run or failed (see logs/analyzer.log)")
+print()
 print("MVT detections (*_detected.json) and alerts.json")
 print("-" * 60)
 for d, _, files in os.walk(mvt):
@@ -675,6 +738,8 @@ for f in (sorted(os.listdir(scans)) if os.path.isdir(scans) else []):
 given = os.environ.get("YARA_RULES_GIVEN", "0")
 if given.isdigit() and int(given) > 0 and not yara_seen:
     print("ATTENTION\tscans/yara_*.txt\t--yara was given but there is no YARA results file (yara missing, or nothing was scanned)")
+elif os.environ.get("YARA_BUILTIN") == "1" and not yara_seen:
+    print("note\tscans/yara_*.txt\tthe bundled YARA rules did not run (yara not installed, or nothing was scanned)")
 if os.path.isfile(ci):
     for line in open(ci, errors="replace"):
         if line.startswith("backup_"):
@@ -701,8 +766,10 @@ write_report() {
       echo
     fi
     echo "Findings summary: FINDINGS.txt"
+    [ ! -f "$CASE/analysis/report.html" ] || echo "Analysis report:  analysis/report.html (also findings.txt, findings.json, apps.csv, timeline.csv)"
     echo "Command log:      logs/commands.tsv"
     echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
+    echo "                  or: python3 '$ANALYZER' verify '$CASE'   (also checks the manifest anchor)"
     echo "Manifest anchor:  $(basename "$CASE").manifest.sha256, saved next to the case folder (a copy of SHA256SUMS's own digest)"
   } >"$CASE/REPORT.txt"
 }
@@ -752,6 +819,7 @@ finalize() {
   echo "done. case folder: $CASE" >&2
   echo "manifest sha256: $(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" >&2
   echo "findings:        $CASE/FINDINGS.txt" >&2
+  [ ! -f "$CASE/analysis/report.html" ] || echo "analysis report: $CASE/analysis/report.html" >&2
 }
 # reap_children : stop every background job this script started (and their children)
 # after Ctrl-C or SIGTERM. Only processes started here are touched.
@@ -790,7 +858,12 @@ fi
   echo "pymobiledevice3: $(have pymobiledevice3 && command -v pymobiledevice3 || echo none)"
   echo "yara:           $(have yara && yara --version 2>&1 | head -1 || echo none)"
   echo "clamscan:       $(have clamscan && clamscan --version 2>&1 | head -1 || echo none)"
-  echo "options:        syslog=${SYSLOG_SECONDS}s sysdiagnose=$SYSDIAGNOSE encrypt_backup=$ENCRYPT fast=$FAST offline=$OFFLINE skip_backup=$SKIP_BACKUP"
+  echo "options:        syslog=${SYSLOG_SECONDS}s sysdiagnose=$SYSDIAGNOSE encrypt_backup=$ENCRYPT fast=$FAST offline=$OFFLINE skip_backup=$SKIP_BACKUP builtin_yara=$USE_BUILTIN_YARA analysis=$((1 - SKIP_ANALYSIS)) bundled_iocs=$BUNDLED_IOCS"
+  echo "script_sha256:  $(sha256sum "$SCRIPT_PATH" | cut -d' ' -f1)"
+  echo "analyzer:       $( [ -f "$ANALYZER" ] && python3 -I "$ANALYZER" version 2>&1 | head -1 || echo none)"
+  echo "builtin_yara_sha256: $( [ "$USE_BUILTIN_YARA" -eq 1 ] && [ -f "$BUILTIN_YARA" ] && sha256sum "$BUILTIN_YARA" | cut -d' ' -f1 || echo none)"
+  [ -z "$BASELINE" ] || echo "baseline:       $BASELINE"
+  [ -z "$CASE_NOTE" ] || echo "note:           $CASE_NOTE"
 } >"$CASE/case_info.txt"
 
 # ------------------------------------------------------------------- IOCs
@@ -886,6 +959,14 @@ if have idevicediagnostics; then
   run ioreg       "$DG/ioreg.txt"        idevicediagnostics -u "$UDID" ioreg
   run mobilegestalt "$DG/mobilegestalt.txt" idevicediagnostics -u "$UDID" mobilegestalt ProductVersion BuildVersion ProductType DeviceName
 fi
+# Developer Mode (iOS 16+) allows development-signed apps and debugging; sideloading tools need it.
+QUIET_FAIL=1
+if have pymobiledevice3; then
+  run developer_mode "$DV/developer_mode.txt" pymobiledevice3 amfi developer-mode-status
+else
+  run developer_mode "$DV/developer_mode.txt" ideviceinfo -u "$UDID" -q com.apple.security.mac.amfi -k DeveloperModeStatus
+fi
+QUIET_FAIL=0
 
 # ----------------------------------------------------- apps and profiles
 phase "installed apps and profiles"
@@ -916,6 +997,8 @@ if have ideviceprovision; then
   run prov_copy "$PR/provisioning_copy.log" ideviceprovision -u "$UDID" copy "$PR/mobileprovision"
 fi
 have pymobiledevice3 && run cfg_profiles "$PR/config_profiles.txt" pymobiledevice3 profile list
+# Supervision / MDM enrollment state (supervised, organization, whether MDM can be removed).
+have pymobiledevice3 && run cloud_config "$PR/cloud_configuration.txt" pymobiledevice3 profile cloud-configuration
 
 # -------------------------------------------------------------- crash reports
 phase "crash reports"
@@ -1117,27 +1200,61 @@ if have file && [ "${#TARGETS[@]}" -gt 0 ]; then
   log INFO "executable-like files: $(wc -l <"$SC/flagged_executables.txt")"
 fi
 
-# 3) YARA (rules from --yara)
-if [ "${#YARA_RULES[@]}" -gt 0 ]; then
+# 3) YARA: the bundled rules/mobile_threats.yar (unless --no-builtin-yara) plus any --yara rules.
+#    yara takes one target per run, so each folder is scanned separately.
+declare -a ALL_YARA=()
+if [ "$USE_BUILTIN_YARA" -eq 1 ]; then
+  if [ -f "$BUILTIN_YARA" ]; then ALL_YARA+=("$BUILTIN_YARA"); else log WARN "bundled YARA rules not found: $BUILTIN_YARA"; fi
+fi
+ALL_YARA+=(${YARA_RULES[@]+"${YARA_RULES[@]}"})
+if [ "${#ALL_YARA[@]}" -gt 0 ] && [ "${#TARGETS[@]}" -gt 0 ]; then
   if have yara; then
-    for r in "${YARA_RULES[@]}"; do
-      name="$(basename "$r")"
+    declare -A YARA_NAMES=()
+    for r in "${ALL_YARA[@]}"; do
+      name="$(basename "$r")"; name="${name//[^A-Za-z0-9._-]/_}"
+      # two rule sets with the same name (from different folders) get separate results files
+      [ -z "${YARA_NAMES[$name]:-}" ] || name="${name}_${#YARA_NAMES[@]}"
+      YARA_NAMES[$name]=1
+      : >"$SC/yara_${name}.txt"
       mapfile -t RFILES < <( if [ -d "$r" ]; then find "$r" -type f \( -name '*.yar' -o -name '*.yara' \) | LC_ALL=C sort; else printf '%s\n' "$r"; fi )
+      [ "${#RFILES[@]}" -gt 0 ] || echo "no *.yar/*.yara files in $r" >>"$SC/yara_${name}.err"
       for rf in "${RFILES[@]}"; do
         for t in "${TARGETS[@]}"; do
-          yara -r -s "$rf" "$t" >>"$SC/yara_${name}.txt" 2>>"$SC/yara_${name}.err"
+          ystart="$(ts)"
+          yara -w -r -s "$rf" "$t" >>"$SC/yara_${name}.txt" 2>>"$SC/yara_${name}.err"; yrc=$?
+          printf '%s\t%s\trc=%s\t%s\t%s\n' "$ystart" "$(ts)" "$yrc" "yara:$name" "$(printf '%q ' yara -w -r -s "$rf" "$t")" >>"$CMDLOG"
+          [ "$yrc" -eq 0 ] || FAILED+=("yara:$name ${t#"$CASE"/} (rc=$yrc)")
         done
       done
-      log INFO "yara $name: $(wc -l <"$SC/yara_${name}.txt" 2>/dev/null || echo 0) result lines"
+      [ -s "$SC/yara_${name}.err" ] || rm -f "$SC/yara_${name}.err"
+      log INFO "yara $name: $(grep -vc '^0x' "$SC/yara_${name}.txt") match(es)$( [ ! -s "$SC/yara_${name}.err" ] || echo "; ERRORS in scans/yara_${name}.err")"
     done
   else
-    log WARN "--yara given but yara is not installed"
+    if [ "${#YARA_RULES[@]}" -gt 0 ]; then log WARN "--yara given but yara is not installed"; else log INFO "yara not installed: bundled YARA rules not run"; fi
   fi
 fi
 
 # 4) ClamAV (run freshclam beforehand for current signatures)
 if have clamscan && [ "${#TARGETS[@]}" -gt 0 ]; then
   clamav_scan "${TARGETS[@]}"
+fi
+
+# ------------------------------------------------------- heuristic analysis
+# forensic_analyzer.py reads the whole case (device info, apps, profiles, crash logs, backup,
+# MVT and scanner output) and writes analysis/. It runs before the manifest, so its output is
+# hashed with the case.
+if [ "$SKIP_ANALYSIS" -eq 0 ]; then
+  phase "heuristic analysis (spyware, stalkerware, MDM/profiles, jailbreak, IOCs)"
+  if [ ! -f "$ANALYZER" ]; then
+    log WARN "forensic_analyzer.py not found next to this script ($ANALYZER); analysis skipped"
+  elif ! python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+    log WARN "the analyzer needs Python 3.8 or newer ($(python3 -V 2>&1)); analysis skipped"
+  else
+    AARGS=(analyze "$CASE" --platform ios --out "$CASE/analysis")
+    [ -z "$BASELINE" ] || AARGS+=(--baseline "$BASELINE")
+    [ "$BUNDLED_IOCS" -eq 1 ] || AARGS+=(--no-bundled-iocs)
+    run_tee analyzer "$CASE/logs/analyzer.log" python3 -I "$ANALYZER" "${AARGS[@]}"
+  fi
 fi
 
 phase "complete"

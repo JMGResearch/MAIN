@@ -7,6 +7,12 @@
 # created automatically. All commands are logged with UTC start/end + exit code,
 # and the whole case is hashed (SHA256SUMS) at the end.
 #
+# After acquisition, forensic_analyzer.py (next to this script, Python 3.8+
+# standard library only) checks the case for backdoors, spyware, stalkerware,
+# root/hooking tools and known-bad indicators and writes analysis/ (report.html,
+# findings.txt/json, apps.csv, timeline.csv). The YARA rules bundled in
+# rules/mobile_threats.yar are used whenever yara is installed.
+#
 # Only acquisition steps that read from the device are used. Nothing is
 # installed on, rooted, or modified on the device. (androidqf and adb backup do
 # push/start small helper activity on the device; see their docs.)
@@ -22,7 +28,7 @@
 set -uo pipefail
 umask 077
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="2.0.0"
 
 # ----------------------------------------------------------------- defaults
 CASE_ID=""
@@ -53,6 +59,15 @@ QUIET_FAIL=0
 FINALIZED=0
 MAINLOG=/dev/null
 CMDLOG=/dev/null
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
+ANALYZER="$SCRIPT_DIR/forensic_analyzer.py"
+BUILTIN_YARA="$SCRIPT_DIR/rules/mobile_threats.yar"
+USE_BUILTIN_YARA=1
+SKIP_ANALYSIS=0
+BUNDLED_IOCS=1
+BASELINE=""
+CASE_NOTE=""
 
 usage() {
   cat <<'EOF'
@@ -64,7 +79,10 @@ Usage: android_forensic.sh [options]
   -o, --out DIR          Output root (default: asks interactively; ./cases if non-interactive)
   -i, --ioc FILE         Extra STIX2 IOC file (repeatable)
       --ioc-dir DIR      Load every *.stix2 directly inside DIR as extra IOCs (repeatable)
-  -y, --yara PATH        YARA rules file or directory (repeatable)
+  -y, --yara PATH        Extra YARA rules file or directory (repeatable). The bundled
+                         rules/mobile_threats.yar (RATs, backdoors, hooking/root tools,
+                         stalkerware tricks) are used too, unless --no-builtin-yara
+      --no-builtin-yara  Do not use the bundled YARA rules
       --apks MODE        all | 3p | none           (default: all)
       --sdcard MODE      targeted | full | none    (default: targeted)
       --pull PATH        Extra remote path to pull (repeatable)
@@ -85,6 +103,11 @@ Usage: android_forensic.sh [options]
       --skip-androidqf   Skip androidqf
       --archive          Create <case>.tar.gz + .sha256 next to the case folder
       --no-lock          Do not chmod -R a-w the case folder at the end
+      --skip-analysis    Do not run forensic_analyzer.py on the case at the end
+      --baseline PATH    Earlier case (or its analysis/ folder) of the same device: the
+                         analysis lists what is new since then (apps, findings, settings)
+      --no-bundled-iocs  The analysis uses only the case's IOCs, not extra_iocs/*.stix2
+      --note TEXT        Free-text note recorded in case_info.txt (authority, reason...)
       --auto-install     Install missing tools without asking (apt packages, pipx, androidqf)
       --tools-dir DIR    Where to install androidqf if it has to be downloaded
   -h, --help             Show this help
@@ -113,6 +136,11 @@ while [ $# -gt 0 ]; do
     -i|--ioc)             EXTRA_IOCS+=("${2:?}"); shift 2 ;;
     --ioc-dir)            IOC_DIRS+=("${2:?}"); shift 2 ;;
     -y|--yara)            YARA_RULES+=("${2:?}"); shift 2 ;;
+    --no-builtin-yara)    USE_BUILTIN_YARA=0; shift ;;
+    --skip-analysis)      SKIP_ANALYSIS=1; shift ;;
+    --baseline)           BASELINE="${2:?}"; shift 2 ;;
+    --no-bundled-iocs)    BUNDLED_IOCS=0; shift ;;
+    --note)               CASE_NOTE="${2?}"; shift 2 ;;
     --apks)               APK_MODE="${2:?}"; shift 2 ;;
     --sdcard)             SDCARD_MODE="${2:?}"; shift 2 ;;
     --pull)               EXTRA_PULLS+=("${2:?}"); shift 2 ;;
@@ -138,6 +166,14 @@ done
 case "$APK_MODE" in all|3p|none) ;; *) echo "bad --apks" >&2; exit 2 ;; esac
 case "$VT_DELAY" in ''|*[!0-9]*) echo "bad --vt-delay (whole seconds)" >&2; exit 2 ;; esac
 case "$SDCARD_MODE" in targeted|full|none) ;; *) echo "bad --sdcard" >&2; exit 2 ;; esac
+if [ -n "$BASELINE" ]; then
+  [ -e "$BASELINE" ] || { echo "--baseline: not found: $BASELINE" >&2; exit 2; }
+  BASELINE="$(readlink -f "$BASELINE")"
+fi
+case "$CASE_NOTE" in *[[:cntrl:]]*) echo "--note: control characters are not allowed" >&2; exit 2 ;; esac
+for r in "${YARA_RULES[@]}"; do
+  [ -e "$r" ] || { echo "--yara: not found: $r" >&2; exit 2; }
+done
 for d in "${IOC_DIRS[@]}"; do
   [ -d "$d" ] || { echo "--ioc-dir: not a folder: $d" >&2; exit 2; }
   mapfile -t _found < <(find "$d" -maxdepth 1 -type f -name '*.stix2' 2>/dev/null | LC_ALL=C sort)
@@ -711,9 +747,37 @@ printf 'start_utc\tend_utc\trc\tlabel\tcommand\n' >"$CMDLOG"
 summarize_findings() {
   local out="$CASE/FINDINGS.txt"
   have python3 || { echo "python3 missing; no findings summary" >"$out"; return; }
-  YARA_RULES_GIVEN="${#YARA_RULES[@]}" python3 - "$CASE" >"$out" 2>&1 <<'PY'
+  YARA_RULES_GIVEN="${#YARA_RULES[@]}" YARA_BUILTIN="$USE_BUILTIN_YARA" SKIP_ANALYSIS="$SKIP_ANALYSIS" \
+    python3 -I - "$CASE" >"$out" 2>&1 <<'PY'
 import json, os, sys
 case = sys.argv[1]
+# Heuristic analysis (forensic_analyzer.py) first: it reads everything below and ranks it.
+fj = os.path.join(case, "analysis", "findings.json")
+print("Heuristic analysis (analysis/report.html, analysis/findings.txt)")
+print("-" * 60)
+if os.path.isfile(fj):
+    try:
+        res = json.load(open(fj, encoding="utf-8"))
+        c = res.get("counts", {})
+        print("VERDICT: %s" % res.get("verdict", "?"))
+        print("counts:  " + " ".join("%s=%s" % (k, c.get(k, 0)) for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")))
+        shown = 0
+        for f in res.get("findings", []):
+            if f.get("severity") in ("CRITICAL", "HIGH", "MEDIUM") and shown < 60:
+                print("  [%s] %s" % (f.get("severity"), f.get("title")))
+                shown += 1
+        gaps = [cv for cv in res.get("coverage", []) if cv.get("status") in ("missing", "partial")]
+        if gaps:
+            print("coverage gaps (checks that could not run fully): %d (see analysis/findings.txt)" % len(gaps))
+        if res.get("errors"):
+            print("ATTENTION\tthe analyzer hit %d internal error(s); those checks are incomplete (analysis/findings.txt)" % len(res["errors"]))
+    except Exception as e:
+        print("ATTENTION\tanalysis/findings.json unreadable (%s)" % e)
+elif os.environ.get("SKIP_ANALYSIS") == "1":
+    print("not run (--skip-analysis); run later:  python3 forensic_analyzer.py analyze <case> --out <folder outside the case>")
+else:
+    print("ATTENTION\tanalysis/findings.json missing: the analyzer did not run or failed (see logs/analyzer.log)")
+print()
 mvt = os.path.join(case, "mvt")
 total = 0
 print("MVT detections (non-empty *_detected.json) and alerts.json")
@@ -765,6 +829,8 @@ for f in (sorted(os.listdir(scans)) if os.path.isdir(scans) else []):
 given = os.environ.get("YARA_RULES_GIVEN", "0")
 if given.isdigit() and int(given) > 0 and not yara_seen:
     print("ATTENTION\tscans/yara_*.txt\t--yara was given but there is no YARA results file (yara missing, or nothing was scanned)")
+elif os.environ.get("YARA_BUILTIN") == "1" and not yara_seen:
+    print("note\tscans/yara_*.txt\tthe bundled YARA rules did not run (yara not installed, or nothing was scanned)")
 # These exist only when something unusual happened, so they are listed when present.
 for name, why in (("packages/rejected_package_names.txt",
                    "package names from the device that are not valid Android package names (possible hostile device)"),
@@ -796,8 +862,10 @@ write_report() {
     [ "${#FAILED[@]}" -eq 0 ] || printf '  - %s\n' "${FAILED[@]:0:200}"
     echo
     echo "Findings summary: FINDINGS.txt"
+    [ ! -f "$CASE/analysis/report.html" ] || echo "Analysis report:  analysis/report.html (also findings.txt, findings.json, apps.csv, timeline.csv)"
     echo "Command log:      logs/commands.tsv"
     echo "Verify integrity: (cd '$CASE' && sha256sum -c SHA256SUMS)"
+    echo "                  or: python3 '$ANALYZER' verify '$CASE'   (also checks the manifest anchor)"
     echo "Manifest anchor:  $(basename "$CASE").manifest.sha256, saved next to the case folder (a copy of SHA256SUMS's own digest)"
   } >"$CASE/REPORT.txt"
 }
@@ -846,6 +914,7 @@ finalize() {
   echo "done. case folder: $CASE" >&2
   echo "manifest sha256: $(sha256sum "$CASE/SHA256SUMS" | cut -d' ' -f1)" >&2
   echo "findings:        $CASE/FINDINGS.txt" >&2
+  [ ! -f "$CASE/analysis/report.html" ] || echo "analysis report: $CASE/analysis/report.html" >&2
 }
 trap finalize EXIT
 trap 'log WARN "signal received, finalizing"; exit 130' INT TERM
@@ -875,7 +944,12 @@ AAPT=""; for b in aapt aapt2; do have "$b" && { AAPT="$b"; break; }; done
   echo "clamscan:       $(have clamscan && clamscan --version 2>&1 | head -1 || echo none)"
   echo "aapt:           ${AAPT:-none}"
   echo "apksigner:      $(have apksigner && echo present || echo none)"
-  echo "options:        apks=$APK_MODE sdcard=$SDCARD_MODE vt=$VT offline=$OFFLINE qf_fast=$QF_FAST"
+  echo "options:        apks=$APK_MODE sdcard=$SDCARD_MODE vt=$VT offline=$OFFLINE qf_fast=$QF_FAST builtin_yara=$USE_BUILTIN_YARA analysis=$((1 - SKIP_ANALYSIS)) bundled_iocs=$BUNDLED_IOCS"
+  echo "script_sha256:  $(sha256sum "$SCRIPT_PATH" | cut -d' ' -f1)"
+  echo "analyzer:       $( [ -f "$ANALYZER" ] && python3 -I "$ANALYZER" version 2>&1 | head -1 || echo none)"
+  echo "builtin_yara_sha256: $( [ "$USE_BUILTIN_YARA" -eq 1 ] && [ -f "$BUILTIN_YARA" ] && sha256sum "$BUILTIN_YARA" | cut -d' ' -f1 || echo none)"
+  [ -z "$BASELINE" ] || echo "baseline:       $BASELINE"
+  [ -z "$CASE_NOTE" ] || echo "note:           $CASE_NOTE"
 } >"$CASE/case_info.txt"
 
 # ------------------------------------------------------------------- IOCs
@@ -977,6 +1051,8 @@ run selinux        "$DV/selinux.txt"           "${ADB[@]}" shell 'getenforce; ca
 run root_artifacts "$DV/root_artifacts.txt"    "${ADB[@]}" shell 'which su; ls -l /system/bin/su /system/xbin/su /sbin/su /su/bin/su /vendor/bin/su /system/app/Superuser.apk /data/adb /data/adb/modules /data/local/tmp 2>&1; true'
 run env            "$DV/environment.txt"       "${ADB[@]}" shell 'env; echo; echo $PATH'
 run ps             "$DV/processes.txt"         "${ADB[@]}" shell 'ps -A -f 2>/dev/null || ps -ef 2>/dev/null || ps'
+# SELinux label per process: an app process running in a privileged domain (or su/magisk) stands out.
+run ps_selinux     "$DV/processes_selinux.txt" "${ADB[@]}" shell 'ps -A -Z 2>/dev/null || ps -Z'
 run top            "$DV/top.txt"               "${ADB[@]}" shell 'top -b -n 1 2>/dev/null || top -n 1'
 run net_ip         "$DV/net_ip.txt"            "${ADB[@]}" shell 'ip addr; echo; ip route; echo; ip rule; echo; ip neigh; echo; ip -s link'
 run net_sockets    "$DV/net_sockets.txt"       "${ADB[@]}" shell 'ss -tunap 2>/dev/null || netstat -anp 2>/dev/null; echo; for f in tcp tcp6 udp udp6 raw raw6 unix arp dev route; do echo "== /proc/net/$f"; cat /proc/net/$f 2>&1; done'
@@ -987,7 +1063,10 @@ run settings_glob  "$DV/settings_global.txt"   "${ADB[@]}" shell settings list g
 run security_opts  "$DV/security_relevant_settings.txt" "${ADB[@]}" shell \
   'for k in adb_enabled adb_wifi_enabled development_settings_enabled install_non_market_apps verifier_verify_adb_installs package_verifier_enable; do echo "global $k = $(settings get global $k)"; done; for k in enabled_accessibility_services accessibility_enabled enabled_notification_listeners enabled_input_methods default_input_method install_non_market_apps location_mode; do echo "secure $k = $(settings get secure $k)"; done'
 run users          "$DV/users.txt"             "${ADB[@]}" shell 'pm list users; echo; cmd user list 2>&1'
-run date_tz        "$DV/device_date_tz.txt"    "${ADB[@]}" shell 'date; getprop persist.sys.timezone'
+# The ISO line carries the device's UTC offset, so device-local log times can be converted to UTC.
+run date_tz        "$DV/device_date_tz.txt"    "${ADB[@]}" shell 'date; getprop persist.sys.timezone; date +%Y-%m-%dT%H:%M:%S%z'
+# User-installed CA certificates (a user CA allows interception of apps' HTTPS traffic).
+run user_ca        "$DV/user_ca_certs.txt"     "${ADB[@]}" shell 'ls -la /data/misc/user/*/cacerts-added 2>&1; true'
 run logcat_all     "$CASE/logcat/logcat_all.txt"   "${ADB[@]}" logcat -d -b all -v threadtime
 run logcat_crash   "$CASE/logcat/logcat_crash.txt" "${ADB[@]}" logcat -d -b crash -v threadtime
 
@@ -996,8 +1075,16 @@ phase "dumpsys (per service)"
 mapfile -t SERVICES < <("${ADB[@]}" shell dumpsys -l </dev/null 2>/dev/null | tr -d '\r' | awk 'NR>1 {gsub(/^[ \t]+/,""); if ($0!="") print}')
 log INFO "dumpsys services found: ${#SERVICES[@]}"
 QUIET_FAIL=1
+declare -A DUMPSYS_SEEN=()
 for s in "${SERVICES[@]}"; do
+  # Service names come from the device and are passed to its shell: only plain names are used.
+  if ! [[ "$s" =~ ^[A-Za-z0-9._:/-]{1,128}$ ]]; then
+    log WARN "skipped a dumpsys service name that is not a plain name: $(printf '%q' "$s")"
+    continue
+  fi
   safe="${s//[^A-Za-z0-9._-]/_}"
+  [ -z "${DUMPSYS_SEEN[$safe]:-}" ] || safe="${safe}_${#DUMPSYS_SEEN[@]}"
+  DUMPSYS_SEEN[$safe]=1
   run "dumpsys:$s" "$CASE/dumpsys/$safe.txt" timeout 240 "${ADB[@]}" shell dumpsys "$s"
 done
 QUIET_FAIL=0
@@ -1014,6 +1101,25 @@ run pm_installed "$PK/packages_installed_paths.txt" "${ADB[@]}" shell pm list pa
 run pm_features  "$PK/features.txt"           "${ADB[@]}" shell pm list features
 run pm_libs      "$PK/libraries.txt"          "${ADB[@]}" shell pm list libraries
 run pm_instr     "$PK/instrumentation.txt"    "${ADB[@]}" shell pm list instrumentation
+# Which components handle the intents that spyware, stalkerware and banking trojans rely on.
+# "--components" (Android 10+) prints one component per line; older versions fall back to "--brief".
+# Read-only queries of the package manager; nothing is started on the device.
+pm_query() {   # pm_query LABEL OUTFILE activities|services|receivers "INTENT ARGS"...
+  local label="$1" out="$2" kind="$3" i cmd=""; shift 3
+  for i in "$@"; do
+    cmd+="echo '== $i'; cmd package query-$kind --components $i 2>/dev/null || cmd package query-$kind --brief $i 2>&1; "
+  done
+  run "$label" "$out" "${ADB[@]}" shell "${cmd}true"
+}
+pm_query q_launcher  "$PK/launcher_activities.txt"         activities "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+pm_query q_a11y      "$PK/query_accessibility.txt"         services   "-a android.accessibilityservice.AccessibilityService"
+pm_query q_notif     "$PK/query_notification_listeners.txt" services  "-a android.service.notification.NotificationListenerService"
+pm_query q_vpn       "$PK/query_vpn_services.txt"          services   "-a android.net.VpnService"
+pm_query q_ime       "$PK/query_input_methods.txt"         services   "-a android.view.InputMethod"
+pm_query q_autofill  "$PK/query_autofill.txt"              services   "-a android.service.autofill.AutofillService"
+pm_query q_admin     "$PK/query_device_admin.txt"          receivers  "-a android.app.action.DEVICE_ADMIN_ENABLED"
+pm_query q_boot      "$PK/query_boot_receivers.txt"        receivers  "-a android.intent.action.BOOT_COMPLETED" "-a android.intent.action.LOCKED_BOOT_COMPLETED"
+pm_query q_sms       "$PK/query_sms_receivers.txt"         receivers  "-a android.provider.Telephony.SMS_RECEIVED" "-a android.provider.Telephony.SMS_DELIVER"
 # Installer-source view: third-party apps not installed by a known store
 tr -d '\r' <"$PK/packages_full.txt" | KNOWN_INSTALLERS_RE="$KNOWN_INSTALLERS_RE" awk '
   /\/data\/app\// && $0 !~ ("installer=(" ENVIRON["KNOWN_INSTALLERS_RE"] ")([[:space:]]|$)") {print}
@@ -1334,9 +1440,15 @@ if have file; then
   log INFO "executable-like pulled files: $(wc -l <"$SC/flagged_executables.txt")"
 fi
 
-# 3) YARA (rules supplied by --yara). Third-party APKs are unpacked first so
-#    rules can see dex/resources, not only the compressed container.
-if [ "${#YARA_RULES[@]}" -gt 0 ]; then
+# 3) YARA: the bundled rules/mobile_threats.yar (unless --no-builtin-yara) plus any --yara rules.
+#    Third-party APKs are unpacked first so rules can see dex/resources, not only the
+#    compressed container. yara takes one target per run, so each folder is scanned separately.
+declare -a ALL_YARA=()
+if [ "$USE_BUILTIN_YARA" -eq 1 ]; then
+  if [ -f "$BUILTIN_YARA" ]; then ALL_YARA+=("$BUILTIN_YARA"); else log WARN "bundled YARA rules not found: $BUILTIN_YARA"; fi
+fi
+ALL_YARA+=(${YARA_RULES[@]+"${YARA_RULES[@]}"})
+if [ "${#ALL_YARA[@]}" -gt 0 ]; then
   if have yara; then
     TARGETS=("$APKDIR" "$PULL")
     if [ "$APK_MODE" != "none" ] && have python3; then
@@ -1349,18 +1461,29 @@ if [ "${#YARA_RULES[@]}" -gt 0 ]; then
       done
       TARGETS+=("$UNP")
     fi
-    for r in "${YARA_RULES[@]}"; do
-      name="$(basename "$r")"
+    declare -A YARA_NAMES=()
+    for r in "${ALL_YARA[@]}"; do
+      name="$(basename "$r")"; name="${name//[^A-Za-z0-9._-]/_}"
+      # two rule sets with the same name (from different folders) get separate results files
+      [ -z "${YARA_NAMES[$name]:-}" ] || name="${name}_${#YARA_NAMES[@]}"
+      YARA_NAMES[$name]=1
+      : >"$SC/yara_${name}.txt"
       mapfile -t RFILES < <( if [ -d "$r" ]; then find "$r" -type f \( -name '*.yar' -o -name '*.yara' \) | LC_ALL=C sort; else printf '%s\n' "$r"; fi )
+      [ "${#RFILES[@]}" -gt 0 ] || echo "no *.yar/*.yara files in $r" >>"$SC/yara_${name}.err"
       for rf in "${RFILES[@]}"; do
         for t in "${TARGETS[@]}"; do
-          [ -d "$t" ] && yara -r -s "$rf" "$t" >>"$SC/yara_${name}.txt" 2>>"$SC/yara_${name}.err"
+          [ -d "$t" ] || continue
+          ystart="$(ts)"
+          yara -w -r -s "$rf" "$t" >>"$SC/yara_${name}.txt" 2>>"$SC/yara_${name}.err"; yrc=$?
+          printf '%s\t%s\trc=%s\t%s\t%s\n' "$ystart" "$(ts)" "$yrc" "yara:$name" "$(printf '%q ' yara -w -r -s "$rf" "$t")" >>"$CMDLOG"
+          [ "$yrc" -eq 0 ] || FAILED+=("yara:$name ${t#"$CASE"/} (rc=$yrc)")
         done
       done
-      log INFO "yara $name: $(wc -l <"$SC/yara_${name}.txt" 2>/dev/null || echo 0) result lines"
+      [ -s "$SC/yara_${name}.err" ] || rm -f "$SC/yara_${name}.err"
+      log INFO "yara $name: $(grep -vc '^0x' "$SC/yara_${name}.txt") match(es)$( [ ! -s "$SC/yara_${name}.err" ] || echo "; ERRORS in scans/yara_${name}.err")"
     done
   else
-    log WARN "--yara given but yara is not installed"
+    if [ "${#YARA_RULES[@]}" -gt 0 ]; then log WARN "--yara given but yara is not installed"; else log INFO "yara not installed: bundled YARA rules not run"; fi
   fi
 fi
 
@@ -1368,6 +1491,23 @@ fi
 if have clamscan; then
   # clamscan exits 1 when something is found; that is a finding, not a failure
   clamav_scan "$APKDIR" "$PULL"
+fi
+
+# ------------------------------------------------------- heuristic analysis
+# forensic_analyzer.py reads the whole case (device state, packages, APKs, logs, MVT and scanner
+# output) and writes analysis/. It runs before the manifest, so its output is hashed with the case.
+if [ "$SKIP_ANALYSIS" -eq 0 ]; then
+  phase "heuristic analysis (backdoors, spyware, stalkerware, root/hooking, IOCs)"
+  if [ ! -f "$ANALYZER" ]; then
+    log WARN "forensic_analyzer.py not found next to this script ($ANALYZER); analysis skipped"
+  elif ! python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>/dev/null; then
+    log WARN "the analyzer needs Python 3.8 or newer ($(python3 -V 2>&1)); analysis skipped"
+  else
+    AARGS=(analyze "$CASE" --platform android --out "$CASE/analysis")
+    [ -z "$BASELINE" ] || AARGS+=(--baseline "$BASELINE")
+    [ "$BUNDLED_IOCS" -eq 1 ] || AARGS+=(--no-bundled-iocs)
+    run_tee analyzer "$CASE/logs/analyzer.log" python3 -I "$ANALYZER" "${AARGS[@]}"
+  fi
 fi
 
 phase "complete"

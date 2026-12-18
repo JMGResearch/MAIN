@@ -3,11 +3,12 @@ built:       2026-12-13T22:27:05.000Z
 zimperium:   Zimperium/IOC clone  commit 1a6d751a5f66e7251a0b9b34d1bfa8f70c231771  (2026-11-30T18:21:02+01:00)
 mvt index:   MVT indicators folder  (values already there are skipped)
 note:        optional/bulk_otp_stealer.stix2 is counted below but is not committed; run build_extra_iocs.py to generate it.
+amended:     2026-12-18 bare domain api.telegram.org removed (shared Telegram Bot API host; its specific file URLs are kept)
 
 OUTPUT FILES (indicators by kind)
   nation_state_spyware.stix2         total=    448  app_id=7  domain=228  file_path=1  ip=84  sha1=11  sha256=110  url=7
   rat_trojan_stealer.stix2           total=   7416  app_id=9  domain=305  ip=46  md5=3980  sha256=3002  url=74
-  banking_fraud_phishing.stix2       total=   7075  domain=1375  ip=158  md5=971  sha256=4549  url=22
+  banking_fraud_phishing.stix2       total=   7074  domain=1374  ip=158  md5=971  sha256=4549  url=22
   optional/watchlist_package_names.stix2 total=     73  app_id=73
   optional/bulk_otp_stealer.stix2    total= 106025  sha256=106025
 
@@ -59,7 +60,7 @@ PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of an
   Zimperium zLabs 2026-07-GoldPickaxe                            added=    30  mvt_dup=    0  dup_here=    0
   Zimperium zLabs 2026-07-RedWing                                added=   112  mvt_dup=    0  dup_here=    0
   Zimperium zLabs 2026-08-RecruitTrap                            added=    47  mvt_dup=    0  dup_here=    0
-  Zimperium zLabs 2026-08-ToxicPanda                             added=   177  mvt_dup=    0  dup_here=    2
+  Zimperium zLabs 2026-08-ToxicPanda                             added=   176  mvt_dup=    0  dup_here=    2
   Zimperium zLabs 2026-09-MantaxOtax                             added=   207  mvt_dup=    0  dup_here=    0
   Zimperium zLabs 2026-09-RatHat                                 added=   178  mvt_dup=    0  dup_here=    0
   Zimperium zLabs 2026-10-CorunaDarkSword                        added=   205  mvt_dup=    0  dup_here=  205
@@ -68,6 +69,8 @@ PER CAMPAIGN (added, skipped as already in MVT index, skipped as duplicate of an
   Zimperium zLabs 2026-Banking-Heist                             added=   883  mvt_dup=    0  dup_here=  289
 
 REJECTED / NOT CONVERTED (reason: count, first 5 examples)
+  shared hosting/service domain (would match unrelated traffic): 1
+      2026-08-ToxicPanda/phishing.csv: api.telegram.org
   URL contains '=' or a quote/space; MVT cannot load it from a pattern: 3
       2025-12-ClayRatv3/urls.csv: https://www.dropbox.com/scl/fi/7gfngj7d9x70jxgiianhe/3.apk?rlkey=wpxplaz2cu0prjwm7u242z8dq&st=g0udnq7q&dl=1
       2025-12-ClayRatv3/urls.csv: https://www.dropbox.com/scl/fi/yr33prk346dlcp8bipp1c/3.apk?rlkey=dro8flhzloeq9at0uccu7zvk4&st=ekebxc0m&dl=1

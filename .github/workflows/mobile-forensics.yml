@@ -1,0 +1,43 @@
+# Tests for Scripts/Mobile Forensics (Linux): analyzer unit tests, bundled YARA rules, shellcheck,
+# and full runs of both acquisition scripts against mock device tools (no phone, no network).
+# Runs on pull requests that touch that folder, or by hand (Actions > mobile-forensics > Run workflow).
+name: mobile-forensics
+
+on:
+  pull_request:
+    paths:
+      - "Scripts/Mobile Forensics (Linux)/**"
+      - ".github/workflows/mobile-forensics.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
+          - os: ubuntu-24.04
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: "Scripts/Mobile Forensics (Linux)"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install yara and shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends yara shellcheck file
+      - name: Unit and end-to-end tests
+        run: python -m unittest discover -s tests -t tests -v
+      - name: Python 3.8 compatibility
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install --quiet vermin
+          vermin -t=3.8- --no-tips --violations --eval-annotations mfa forensic_analyzer.py tests extra_iocs/build_extra_iocs.py
