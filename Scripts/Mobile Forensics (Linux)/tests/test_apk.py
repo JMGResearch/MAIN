@@ -1,10 +1,11 @@
 """APK internals: zip reader, binary XML, resources.arsc, DEX strings, signing blocks, DER, zip tricks."""
+import hashlib
 import os
 import unittest
 
 import helpers  # noqa: F401  (import paths)
 import fixtures as F
-from mfa import apk, der
+from mfa import apk, der, util
 
 
 def signal_codes(rep):
@@ -86,6 +87,10 @@ class DerTests(unittest.TestCase):
         self.assertIn("CN=Acme\\+Signer", info["subject"])
         self.assertEqual(info["serial"], "80ff")
         self.assertEqual(len(info["sha256"]), 64)
+        # fingerprints in the forms indicator lists publish (MD5/SHA-1 also work on FIPS-mode Python 3.9+)
+        self.assertEqual((info["sha1"], info["md5"]), (hashlib.sha1(c).hexdigest(), hashlib.md5(c).hexdigest()))
+        self.assertEqual(util.sha1_ident(b"abc").hexdigest(), "a9993e364706816aba3e25717850c26c9cd0d89d")
+        self.assertEqual(util.md5_ident(b"abc").hexdigest(), "900150983cd24fb0d6963f7d28e17f72")
 
     def test_pkcs7(self):
         c1 = F.x509_certificate(F.DEBUG_SUBJECT, seed="a")

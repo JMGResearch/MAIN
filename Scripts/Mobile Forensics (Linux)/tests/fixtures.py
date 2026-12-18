@@ -21,10 +21,23 @@ import os
 import plistlib
 import sqlite3
 import struct
+import sys
 import tarfile
 import zipfile
 import zlib
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+# MD5/SHA-1 here only build file formats and identifiers; the flag lets FIPS-mode Python 3.9+ compute
+# them. Kept apart from mfa.util so the expected values do not come from the code under test.
+_NOT_SECURITY = {"usedforsecurity": False} if sys.version_info >= (3, 9) else {}
+
+
+def sha1_ident(data: bytes = b""):
+    return hashlib.sha1(data, **_NOT_SECURITY)
+
+
+def md5_ident(data: bytes = b""):
+    return hashlib.md5(data, **_NOT_SECURITY)
 
 # ============================================================================ DER
 OIDS = {"CN": "2.5.4.3", "C": "2.5.4.6", "L": "2.5.4.7", "ST": "2.5.4.8", "O": "2.5.4.10", "OU": "2.5.4.11",
@@ -356,7 +369,7 @@ def dex(strings: Iterable[str]) -> bytes:
     struct.pack_into("<III", b, 0x20, len(b), 0x70, 0x12345678)
     struct.pack_into("<II", b, 0x38, len(ss), ids_off if ss else 0)
     struct.pack_into("<II", b, 0x68, len(data), data_off)
-    b[12:32] = hashlib.sha1(bytes(b[32:])).digest()
+    b[12:32] = sha1_ident(bytes(b[32:])).digest()
     struct.pack_into("<I", b, 8, zlib.adler32(bytes(b[12:])) & 0xFFFFFFFF)
     return bytes(b)
 
@@ -633,8 +646,8 @@ def make_apks(apk_root: str) -> Dict[str, Dict[str, str]]:
     for pkg, kw in builds.items():
         path = os.path.join(apk_root, pkg, "base.apk")
         data = build_apk(path, **kw)
-        out[pkg] = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "sha1": hashlib.sha1(data).hexdigest(),
-                    "md5": hashlib.md5(data).hexdigest(), "size": str(len(data))}
+        out[pkg] = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "sha1": sha1_ident(data).hexdigest(),
+                    "md5": md5_ident(data).hexdigest(), "size": str(len(data))}
     return out
 
 
@@ -945,7 +958,7 @@ def make_ios_case(root: str, infected: bool = True, name: str = "") -> str:
     rows = []
     if infected:
         prefs = {"NetworkServices": {"A": {"Proxies": {"HTTPEnable": 1, "HTTPProxy": C2_DOMAIN, "HTTPPort": 3128}}}}
-        fid = hashlib.sha1(b"SystemPreferencesDomain-SystemConfiguration/preferences.plist").hexdigest()
+        fid = sha1_ident(b"SystemPreferencesDomain-SystemConfiguration/preferences.plist").hexdigest()
         _w(bdir, os.path.join(fid[:2], fid), plistlib.dumps(prefs))
         rows.append((fid, "SystemPreferencesDomain", "SystemConfiguration/preferences.plist"))
         stub = {"PayloadDisplayName": "Hidden Proxy", "PayloadType": "Configuration", "PayloadIdentifier": "com.example.hiddenproxy",
@@ -953,7 +966,7 @@ def make_ios_case(root: str, infected: bool = True, name: str = "") -> str:
                 "PayloadContent": [{"PayloadType": "com.apple.proxy.http.global", "PayloadIdentifier": "com.example.hiddenproxy.http",
                                     "PayloadUUID": "0D1C2B3A-4F5E-4D6C-8B7A-9F8E7D6C5B4A", "PayloadVersion": 1,
                                     "ProxyServer": "203.0.113.9", "ProxyServerPort": 8888}]}
-        fid2 = hashlib.sha1(b"SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles-profile.stub").hexdigest()
+        fid2 = sha1_ident(b"SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles-profile.stub").hexdigest()
         _w(bdir, os.path.join(fid2[:2], fid2), plistlib.dumps(stub))
         rows.append((fid2, "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                      "Library/ConfigurationProfiles/profile-abc.stub"))
@@ -968,13 +981,13 @@ def make_ios_case(root: str, infected: bool = True, name: str = "") -> str:
     with open(os.path.join(bdir, "Status.plist"), "wb") as fh:
         plistlib.dump({"BackupState": "new", "Date": dt.datetime(2026, 12, 10, 11, 0, 0), "IsFullBackup": False,
                        "SnapshotState": "finished", "UUID": "6A0C1A4E-0B5C-4E64-9A0D-5C2B7E7E0F11", "Version": "3.3"}, fh)
-    sms_id = hashlib.sha1(b"HomeDomain-Library/SMS/sms.db").hexdigest()
+    sms_id = sha1_ident(b"HomeDomain-Library/SMS/sms.db").hexdigest()
     _ios_sms_db(os.path.join(bdir, sms_id[:2], sms_id),
                 ("Your parcel is held, pay the fee: https://%s/p/7" % C2_DOMAIN) if infected else "Dinner at 7? Menu: https://example.org/menu")
     rows.append((sms_id, "HomeDomain", "Library/SMS/sms.db"))
     if infected:
         rel = "Library/WebKit/WebsiteData/LocalStorage/https_%s_0.localstorage" % C2_DOMAIN
-        fid3 = hashlib.sha1(("AppDomain-com.apple.mobilesafari-" + rel).encode()).hexdigest()
+        fid3 = sha1_ident(("AppDomain-com.apple.mobilesafari-" + rel).encode()).hexdigest()
         _w(bdir, os.path.join(fid3[:2], fid3), b"SQLite format 3\x00")
         rows.append((fid3, "AppDomain-com.apple.mobilesafari", rel))
     _manifest_db(os.path.join(bdir, "Manifest.db"), rows)

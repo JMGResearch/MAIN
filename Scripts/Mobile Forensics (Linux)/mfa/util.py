@@ -2,12 +2,28 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import os
 import re
+import sys
 from typing import Dict, Iterator, List, Optional, Tuple
 
 MiB = 1 << 20
 DEFAULT_TEXT_LIMIT = 256 * MiB
+
+# MD5 and SHA-1 only name files and certificates here, to match indicator lists that publish them;
+# nothing relies on them for security. Saying so lets Python 3.9+ compute them in FIPS mode, where
+# plain hashlib.md5() / hashlib.sha1() are refused.
+if sys.version_info >= (3, 9):
+    def md5_ident(data: bytes = b""):
+        """hashlib MD5 object for identifying data (not for security)."""
+        return hashlib.md5(data, usedforsecurity=False)  # novermin
+
+    def sha1_ident(data: bytes = b""):
+        """hashlib SHA-1 object for identifying data (not for security)."""
+        return hashlib.sha1(data, usedforsecurity=False)  # novermin
+else:  # Python 3.8 has no usedforsecurity flag
+    md5_ident, sha1_ident = hashlib.md5, hashlib.sha1
 
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
