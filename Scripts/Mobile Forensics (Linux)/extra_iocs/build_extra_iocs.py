@@ -4,7 +4,10 @@ build_extra_iocs.py - turn non-STIX mobile IOC sources into STIX2 files that MVT
 
 Inputs
   --zimperium DIR    a local clone of github.com/Zimperium/IOC (CSV/TXT files, no STIX)
-  --manual FILE      manual_sources.json (indicators read from reports: Lookout, NCSC, ...)
+  --manual FILE      manual_sources.json (indicators read from reports: Lookout, NCSC, ...).
+                     Each source: id, campaign, tier, url (the report's address) and indicator
+                     lists sha1, sha256, md5, ip, domain, urls, app_id, file_path. Read strictly:
+                     duplicate keys or malformed entries stop the build.
   --mvt-ioc-dir DIR  optional: MVT's downloaded *.stix2 files, used to skip values MVT already has
 
 Outputs (in --out)
@@ -82,6 +85,9 @@ SHARED_HOSTS = {
     "s3.amazonaws.com", "workers.dev", "pages.dev", "web.app", "firebaseapp.com", "firebasedatabase.app",
     "herokuapp.com", "vercel.app", "netlify.app", "blogspot.com", "weebly.com", "wixsite.com", "sites.google.com",
     "discord.com", "cdn.discordapp.com", "pastebin.com", "ipfs.io", "icanhazip.com", "ipv4.icanhazip.com",
+    # service APIs that legitimate apps call too (a specific URL path on them is still accepted)
+    "api.telegram.org", "core.telegram.org", "web.telegram.org", "discordapp.com", "api.ipify.org", "ipinfo.io",
+    "ip-api.com", "checkip.amazonaws.com", "ifconfig.me",
 }
 CLOUDFLARE = [ipaddress.ip_network(n) for n in (
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
@@ -377,8 +383,50 @@ def process_zimperium(repo: Path, b: Builder, rejects: Rejects):
                         b.add(t, camp, kind, v, note)
 
 
+TIERS = {"nation_state", "rat", "banking", "watchlist", "bulk"}
+# Indicator lists a manual source may carry. "url" is the report's own address (a string);
+# indicator URLs go in "urls". (An earlier manual_sources.json used "url" twice in one entry:
+# JSON keeps the last value, so the report address was silently replaced by the indicator list.)
+MANUAL_KINDS = ("sha1", "sha256", "md5", "ip", "domain", "urls", "app_id", "file_path")
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r} in one JSON object; the first value would be lost")
+        out[k] = v
+    return out
+
+
+def load_manual(path: Path) -> dict:
+    """Read manual_sources.json strictly: duplicate keys and malformed entries are errors."""
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
+    problems = []
+    ids = set()
+    for n, s in enumerate(data.get("sources", [])):
+        where = f"sources[{n}] ({s.get('id', '?')})"
+        for key in ("id", "campaign", "tier", "url"):
+            if not isinstance(s.get(key), str) or not s.get(key):
+                problems.append(f"{where}: '{key}' must be a non-empty string")
+        if s.get("tier") not in TIERS:
+            problems.append(f"{where}: unknown tier {s.get('tier')!r} (expected one of {sorted(TIERS)})")
+        if s.get("id") in ids:
+            problems.append(f"{where}: id used twice")
+        ids.add(s.get("id"))
+        if isinstance(s.get("url"), str) and not re.match(r"^https?://", s["url"]):
+            problems.append(f"{where}: 'url' (the report address) must start with http:// or https://")
+        for key in MANUAL_KINDS:
+            v = s.get(key, [])
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                problems.append(f"{where}: '{key}' must be a list of strings")
+    if problems:
+        raise ValueError("manual sources file is not valid:\n  " + "\n  ".join(problems))
+    return data
+
+
 def process_manual(path: Path, b: Builder, rejects: Rejects, ref_out: list):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = load_manual(path)
     for s in data["sources"]:
         tier = s["tier"]
         desc = (f"Source: {s['url']} (published {s.get('published', 'n/a')}). {s.get('attribution', '')} "
@@ -389,7 +437,7 @@ def process_manual(path: Path, b: Builder, rejects: Rejects, ref_out: list):
         camp = s["campaign"]
         b.campaign(tier, camp, desc, refs)
         note = f"{camp}: {s['url']}"
-        for kind_key in ("sha1", "sha256", "md5", "ip", "domain", "url", "app_id", "file_path"):
+        for kind_key in MANUAL_KINDS:
             for raw in s.get(kind_key, []):
                 if kind_key == "file_path":
                     # a device path, kept case-sensitive; MVT splits patterns on '=', so those, quotes,
@@ -403,10 +451,15 @@ def process_manual(path: Path, b: Builder, rejects: Rejects, ref_out: list):
                         rejects.add("mainstream app id left out of the watchlist", s["id"], raw)
                         continue
                     res = [("app_id", raw)]
-                elif kind_key in ("sha1", "sha256", "md5"):
-                    res = classify(raw, s["id"], rejects)
                 else:
                     res = classify(raw, s["id"], rejects)
+                    # A value must be what its list says it is: a typo in a "sha1" list must not
+                    # quietly become a domain indicator. A URL also yields its host as a domain.
+                    allowed = {"urls": {"url", "domain", "ip"}}.get(kind_key, {kind_key})
+                    wrong = [k for k, _ in res if k not in allowed]
+                    if wrong or (raw.strip() and not res and kind_key != "urls"):
+                        rejects.add(f"value in the '{kind_key}' list is not a valid {kind_key} indicator", s["id"], raw)
+                        continue
                 for kind, v in res:
                     b.add(tier, camp, kind, v, note)
     ref_out.append("Values read from reports but not converted to STIX2 (MVT cannot match them):")
