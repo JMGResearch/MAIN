@@ -529,6 +529,51 @@ def _tcp_line(i: int, lip: str, lport: int, rip: str, rport: int, st: str, uid: 
         i, _hex_ip(lip), lport, _hex_ip(rip), rport, st, uid, inode)
 
 
+def android_backup_ab(sms: Sequence[Dict[str, str]]) -> bytes:
+    """An unencrypted adb backup as 'adb backup -nocompress' writes it, holding the telephony provider's
+    SMS backup (zlib-compressed JSON), which MVT's check-backup reads."""
+    payload = zlib.compress(json.dumps(list(sms)).encode("utf-8"))
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name, data in (("apps/com.android.providers.telephony/_manifest", b"1\ncom.android.providers.telephony\n"),
+                           ("apps/com.android.providers.telephony/d_f/000000_sms_backup", payload)):
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime, info.mode = len(data), 1765368000, 0o600
+            tar.addfile(info, io.BytesIO(data))
+    return b"ANDROID BACKUP\n5\n0\nnone\n" + buf.getvalue()
+
+
+def write_androidqf(case: str, apps: Sequence[Tuple[str, str, str, int, bool]], built: Dict[str, Dict[str, object]],
+                    backup_ab: bytes) -> None:
+    """androidqf/ as androidqf leaves it after an acquisition (the files MVT's check-androidqf reads),
+    made from the case's own device data."""
+    w = lambda rel, data: _w(case, rel, data)  # noqa: E731
+
+    def rd(rel: str) -> str:
+        with open(os.path.join(case, rel), encoding="utf-8") as fh:
+            return fh.read()
+    w("androidqf/acquisition.json", json.dumps({"uuid": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "androidqf_version": "fixture",
+                                                "storage_path": "androidqf", "started": "2026-12-10T12:05:00Z",
+                                                "completed": "2026-12-10T12:09:00Z", "collector": None}, indent=1))
+    w("androidqf/getprop.txt", rd("device/getprop.txt"))
+    for ns in ("global", "secure", "system"):
+        w("androidqf/settings_%s.txt" % ns, rd("device/settings_%s.txt" % ns))
+    ps = ["USER            PID   PPID     VSZ    RSS WCHAN            ADDR S NAME"]
+    for line in rd("device/processes.txt").splitlines()[1:]:
+        cols = line.split(None, 7)
+        if len(cols) == 8:
+            ps.append("%-12s %6s %6s %7d %6d %-16s %4s S %s" % (cols[0], cols[1], cols[2], 0, 0, "0", "0", cols[7].split()[0]))
+    w("androidqf/processes.txt", "\n".join(ps) + "\n")
+    pkgs = []
+    for name, path, installer, uid, system in apps:
+        b = built.get(name, {})
+        pkgs.append({"name": name, "files": [{"path": path, "local_name": "", "md5": b.get("md5", ""), "sha1": b.get("sha1", ""),
+                                              "sha256": b.get("sha256", ""), "sha512": ""}],
+                     "installer": installer or "null", "uid": uid, "disabled": False, "system": system, "third_party": not system})
+    w("androidqf/packages.json", json.dumps(pkgs, indent=1))
+    w("androidqf/backup.ab", backup_ab)
+
+
 SPY_PKG = "com.android.sysupdate"
 RAT_PKG = "com.example.remotetool"
 GOOD_PKG = "com.example.messenger"
@@ -776,6 +821,12 @@ def make_android_case(root: str, infected: bool = True, name: str = "") -> str:
     if RAT_PKG in built:
         inds.append(("file:hashes.sha256", built[RAT_PKG]["sha256"]))
     w("iocs/test_indicators.stix2", json.dumps(stix2_bundle("MFA Test Family", inds)))
+    # adb backup (SMS) and the androidqf acquisition, as the script leaves them in the case
+    body = ("Your parcel is held, pay the fee: https://%s/p/7" % C2_DOMAIN) if infected else "Dinner at 7? Menu: https://example.org/menu"
+    ab = android_backup_ab([{"address": "+15550100", "body": body, "date": "1764928800000", "date_sent": "0",
+                             "read": "1", "status": "-1", "type": "1"}])
+    w("backup/backup.ab", ab)
+    write_androidqf(case, apps, built, ab)
     return case
 
 
@@ -784,6 +835,26 @@ def _manifest_db(path: str, rows: Sequence[Tuple[str, str, str]]) -> None:
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE Files (fileID TEXT PRIMARY KEY, domain TEXT, relativePath TEXT, flags INTEGER, file BLOB)")
     con.executemany("INSERT INTO Files VALUES (?,?,?,1,NULL)", rows)
+    con.commit()
+    con.close()
+
+
+PROFILE_UUID = "8E0A4F4C-6C2B-4C49-9C1E-3F5A2B7D9E10"   # payload UUID of the infected case's hidden proxy profile
+
+
+def _ios_sms_db(path: str, text: str) -> None:
+    """sms.db with one received message (message and handle tables, as MVT's SMS module reads them)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    when = int((dt.datetime(2026, 12, 5, 10, 0, 0) - dt.datetime(2001, 1, 1)).total_seconds()) * 1000000000
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE handle (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT, service TEXT)")
+    con.execute("CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, text TEXT, handle_id INTEGER, "
+                "service TEXT, account TEXT, date INTEGER, date_read INTEGER, date_delivered INTEGER, is_from_me INTEGER, "
+                "cache_has_attachments INTEGER)")
+    con.execute("INSERT INTO handle (id, service) VALUES ('+15550100', 'SMS')")
+    con.execute("INSERT INTO message (guid, text, handle_id, service, account, date, date_read, date_delivered, is_from_me, "
+                "cache_has_attachments) VALUES ('6F1D9C2A-0000-4000-8000-000000000001', ?, 1, 'SMS', 'p:+15550199', ?, ?, 0, 0, 0)",
+                (text, when, when))
     con.commit()
     con.close()
 
@@ -877,16 +948,38 @@ def make_ios_case(root: str, infected: bool = True, name: str = "") -> str:
         fid = hashlib.sha1(b"SystemPreferencesDomain-SystemConfiguration/preferences.plist").hexdigest()
         _w(bdir, os.path.join(fid[:2], fid), plistlib.dumps(prefs))
         rows.append((fid, "SystemPreferencesDomain", "SystemConfiguration/preferences.plist"))
-        stub = {"PayloadDisplayName": "Hidden Proxy", "InstallDate": dt.datetime(2026, 11, 2, 9, 0, 0),
-                "PayloadContent": [{"PayloadType": "com.apple.proxy.http.global", "ProxyServer": "203.0.113.9", "ProxyServerPort": 8888}]}
+        stub = {"PayloadDisplayName": "Hidden Proxy", "PayloadType": "Configuration", "PayloadIdentifier": "com.example.hiddenproxy",
+                "PayloadUUID": PROFILE_UUID, "PayloadVersion": 1, "InstallDate": dt.datetime(2026, 11, 2, 9, 0, 0),
+                "PayloadContent": [{"PayloadType": "com.apple.proxy.http.global", "PayloadIdentifier": "com.example.hiddenproxy.http",
+                                    "PayloadUUID": "0D1C2B3A-4F5E-4D6C-8B7A-9F8E7D6C5B4A", "PayloadVersion": 1,
+                                    "ProxyServer": "203.0.113.9", "ProxyServerPort": 8888}]}
         fid2 = hashlib.sha1(b"SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles-profile.stub").hexdigest()
         _w(bdir, os.path.join(fid2[:2], fid2), plistlib.dumps(stub))
         rows.append((fid2, "SysSharedContainerDomain-systemgroup.com.apple.configurationprofiles",
                      "Library/ConfigurationProfiles/profile-abc.stub"))
         w("scans/interesting_paths.txt", "HomeDomain/Library/Preferences/com.saurik.Cydia.plist\n")
+    # what makes it an iTunes backup for MVT: Info.plist next to Manifest.db (and Status.plist)
+    with open(os.path.join(bdir, "Info.plist"), "wb") as fh:
+        plistlib.dump({"Build Version": info["BuildVersion"], "Device Name": "Test iPhone", "Display Name": "Test iPhone",
+                       "GUID": "0123456789ABCDEF0123456789ABCDEF", "Last Backup Date": dt.datetime(2026, 12, 10, 11, 0, 0),
+                       "Product Name": "iPhone 13", "Product Type": info["ProductType"], "Product Version": info["ProductVersion"],
+                       "Serial Number": info["SerialNumber"], "Target Identifier": udid, "Target Type": "Device",
+                       "Unique Identifier": udid, "iTunes Version": "12.13"}, fh)
+    with open(os.path.join(bdir, "Status.plist"), "wb") as fh:
+        plistlib.dump({"BackupState": "new", "Date": dt.datetime(2026, 12, 10, 11, 0, 0), "IsFullBackup": False,
+                       "SnapshotState": "finished", "UUID": "6A0C1A4E-0B5C-4E64-9A0D-5C2B7E7E0F11", "Version": "3.3"}, fh)
+    sms_id = hashlib.sha1(b"HomeDomain-Library/SMS/sms.db").hexdigest()
+    _ios_sms_db(os.path.join(bdir, sms_id[:2], sms_id),
+                ("Your parcel is held, pay the fee: https://%s/p/7" % C2_DOMAIN) if infected else "Dinner at 7? Menu: https://example.org/menu")
+    rows.append((sms_id, "HomeDomain", "Library/SMS/sms.db"))
+    if infected:
+        rel = "Library/WebKit/WebsiteData/LocalStorage/https_%s_0.localstorage" % C2_DOMAIN
+        fid3 = hashlib.sha1(("AppDomain-com.apple.mobilesafari-" + rel).encode()).hexdigest()
+        _w(bdir, os.path.join(fid3[:2], fid3), b"SQLite format 3\x00")
+        rows.append((fid3, "AppDomain-com.apple.mobilesafari", rel))
     _manifest_db(os.path.join(bdir, "Manifest.db"), rows)
     inds = [("domain-name:value", C2_DOMAIN), ("app:id", "com.bad.spyapp"), ("process:name", "bh"),
-            ("configuration-profile:id", "com.mdm.unknown.profile")]
+            ("configuration-profile:id", "com.mdm.unknown.profile"), ("configuration-profile:id", PROFILE_UUID)]
     w("iocs/test_indicators.stix2", json.dumps(stix2_bundle("MFA Test iOS Family", inds)))
     return case
 

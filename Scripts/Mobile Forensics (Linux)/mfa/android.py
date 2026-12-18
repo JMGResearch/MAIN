@@ -13,8 +13,8 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from . import apk as apkmod
 from .context import Context
-from .findings import (C_BACKDOOR, C_CONFIG, C_EVASION, C_INTEGRITY, C_IOC, C_MITM, C_ROOT, C_SCANNER,
-                       C_SIDELOAD, C_SPY, Evidence, severity_for_score)
+from .findings import (C_BACKDOOR, C_CONFIG, C_COVERAGE, C_EVASION, C_INTEGRITY, C_IOC, C_MITM, C_ROOT, C_SCANNER,
+                       C_SIDELOAD, C_SPY, RANK, Evidence, severity_for_score)
 from .util import (DeviceClock, MiB, iter_lines, parse_getprop, parse_local_ts, parse_settings, sanitize, uniq)
 
 PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$")
@@ -1882,16 +1882,77 @@ def _summarize_record(rec: object) -> str:
     return sanitize(str(rec), 600)
 
 
+# MVT alert levels (MVT 2026.x keeps one per alert) mapped to ours.
+MVT_LEVELS = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW", "INFO": "INFO", "INFORMATIONAL": "INFO"}
+# Console log record: level label (padded), then [logger] and the message. Rich wraps long messages
+# at 80 columns, so a record can continue on the following lines.
+_MVT_REC = re.compile(r"^(?P<lvl>(?:CRITICAL|HIGH|MEDIUM|LOW|INFO) ALERT|FATAL|CRITICAL|ERROR|WARNING|INFO|DEBUG)?\s*"
+                      r"\[(?P<logger>mvt[\w.]*)\]\s?(?P<msg>.*)$")
+_MVT_BOX = re.compile(r"^\s*[\u2500-\u257f]")
+# Operational warnings that say nothing about the device.
+_MVT_NOISE = re.compile(r"(?i)new version|update|download|deprecat|no indicators|indicators? (file|folder)|virustotal|"
+                        r"persist\.sys\.timezone|timezone|not found, skipping|skipping")
+
+
+def _mvt_log_records(path: str) -> List[Tuple[int, str, str]]:
+    """(line, level, message) for each record of an MVT console log, with wrapped lines joined."""
+    out: List[List] = []
+    prev = ""
+    for n, line in iter_lines(path, 64 * MiB):
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", line).rstrip("\r\n")
+        if not clean.strip() or _MVT_BOX.match(clean) or "MVT produced" in clean:
+            prev = ""
+            continue
+        m = _MVT_REC.match(clean)
+        if m:
+            out.append([n, (m.group("lvl") or "INFO").upper(), m.group("msg").strip()])
+        elif out and prev:
+            # rich breaks a word only when the word alone fills the line (a long path); otherwise at a space
+            joiner = "" if len(prev) >= 79 and " " not in prev.strip() else " "
+            out[-1][2] = (out[-1][2] + joiner + clean.strip()).strip()
+        prev = clean if out else ""
+    return [(n, lvl, sanitize(msg, 600)) for n, lvl, msg in out]
+
+
+def _mvt_alert_text(rec: object) -> str:
+    """One line per MVT record: the alert message and matched indicator (MVT 2026.x), or key fields (older MVT)."""
+    if isinstance(rec, dict) and isinstance(rec.get("message"), str) and rec["message"].strip():
+        text = rec["message"].strip()
+        mi = rec.get("matched_indicator")
+        if isinstance(mi, dict) and mi.get("value"):
+            text += " [indicator %s %s, %s]" % (mi.get("type", "?"), mi.get("value"), mi.get("name") or mi.get("stix2_file_name") or "?")
+        return sanitize(text, 600)
+    return _summarize_record(rec)
+
+
 def check_mvt_outputs(ctx: Context, folder: str) -> None:
-    """MVT *_detected.json files (indicator matches made by MVT) and MVT warnings in its logs."""
+    """MVT results: the alerts in *_detected.json and alerts.json, and MVT runs that stopped or skipped data.
+
+    MVT 2026.x writes each alert with a level, its message, the record and the indicator that matched
+    (null for heuristics such as "root app installed"). Indicator matches become MVT-DETECTED at MVT's
+    level (CRITICAL, or HIGH for weaker matches such as a domain named in a backup file path);
+    heuristic alerts keep MVT's level, capped at HIGH, as MVT-ALERT. Older MVT wrote only the flagged
+    records; those stay CRITICAL MVT-DETECTED, as before.
+    """
     f = ctx.f
     root = ctx.p(folder)
+    groups: Dict[Tuple[str, str, str, str], List[Tuple[str, object]]] = {}
+    seen: Set[str] = set()
     total = 0
+    current_format = False
+    checks: Dict[str, int] = {}
     if os.path.isdir(root):
-        for d, _dirs, files in os.walk(root):
-            for fn in sorted(files):
-                if not fn.endswith("_detected.json"):
-                    continue
+        for d, dirs, files in os.walk(root):
+            dirs.sort()
+            check = os.path.relpath(d, root)
+            if check != "." and ("info.json" in files or "command.log" in files):
+                checks.setdefault(check, 0)
+            if "alerts_timeline.csv" in files or "alerts.json" in files:
+                current_format = True
+            names = sorted(fn for fn in files if fn.endswith("_detected.json"))
+            if "alerts.json" in files:
+                names.append("alerts.json")   # the union of the module files; only records not seen there are added
+            for fn in names:
                 path = os.path.join(d, fn)
                 rel = os.path.relpath(path, ctx.case)
                 try:
@@ -1901,34 +1962,100 @@ def check_mvt_outputs(ctx: Context, folder: str) -> None:
                     f.note("MVT results", "partial", "%s unreadable: %s" % (rel, e))
                     continue
                 recs = data if isinstance(data, list) else ([data] if data else [])
-                if not recs:
-                    continue
-                total += len(recs)
-                module = fn[: -len("_detected.json")]
-                f.add("MVT-DETECTED", "CRITICAL", C_IOC, "MVT matched indicators in %s (%d record%s)" % (module, len(recs), "s" if len(recs) != 1 else ""),
-                      "MVT compared this data source against the loaded indicator files and found matches. First records: "
-                      + " | ".join(_summarize_record(r) for r in recs[:5]), subject=module,
-                      evidence=[ctx.ev(rel, 0, _summarize_record(r)) for r in recs[:10]],
-                      recommendation="Open the JSON file for the full records and the indicator that matched.")
+                for rec in recs:
+                    key = d + "\0" + json.dumps(rec, sort_keys=True, default=str)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    total += 1
+                    if check != ".":
+                        checks[check] = checks.get(check, 0) + 1
+                    # MVT 2026.x names the module in each record; older files are named after it
+                    named = rec.get("module") if isinstance(rec, dict) else None
+                    module = (sanitize(named.strip(), 80) if isinstance(named, str) and named.strip()
+                              else fn[: -len("_detected.json")] if fn != "alerts.json" else "alerts")
+                    level = rec.get("level") if isinstance(rec, dict) else None
+                    if isinstance(level, str) and level.upper() in MVT_LEVELS:
+                        current_format = True
+                        lv = MVT_LEVELS[level.upper()]
+                        if rec.get("matched_indicator"):
+                            kind, sev = "ioc", (lv if lv in ("CRITICAL", "HIGH") else "HIGH")
+                        else:
+                            kind, sev = "alert", ("HIGH" if lv == "CRITICAL" else lv)
+                    else:
+                        kind, sev = ("old-ioc" if isinstance(rec, dict) and rec.get("matched_indicator") else "old-flagged"), "CRITICAL"
+                    groups.setdefault((kind, sev, check, module), []).append((rel, rec))
+    for (kind, sev, check, module), items in sorted(groups.items(), key=lambda kv: (RANK[kv[0][1]], kv[0][2], kv[0][3], kv[0][0])):
+        texts = [_mvt_alert_text(r) for _, r in items]
+        n = len(items)
+        plural = "s" if n != 1 else ""
+        src = "MVT check-%s" % check if check != "." else "MVT"
+        ev = [ctx.ev(rel, 0, t) for (rel, _), t in zip(items[:10], texts[:10])]
+        # titles name the check and level: findings with the same rule, subject and title are merged
+        if kind == "alert":
+            title = ("%s %s alert (%s): %s" % (src, sev, module, texts[0][:160]) if n == 1
+                     else "%s raised %d %s alerts in %s" % (src, n, sev, module))
+            f.add("MVT-ALERT", sev, C_SCANNER, title,
+                  "%s flagged this with its own heuristics (no indicator matched): %s" % (src, " | ".join(texts[:5])),
+                  subject=module, evidence=ev,
+                  recommendation="MVT's alert levels are its own; open the JSON file for the full record.")
+        else:
+            if kind == "ioc":
+                title = "%s matched indicators in %s (%d %s record%s)" % (src, module, n, sev, plural)
+            else:
+                title = "%s %s in %s (%d record%s)" % (
+                    src, "matched indicators" if kind == "old-ioc" else "flagged records", module, n, plural)
+            f.add("MVT-DETECTED", sev, C_IOC, title,
+                  "%s compared this data against the loaded indicator files and found matches: %s" % (src, " | ".join(texts[:5])),
+                  subject=module, evidence=ev,
+                  recommendation="Open the JSON file for the full records and the indicator that matched.")
+    # how each MVT run ended (commands.tsv has the exit status; the console log says why)
+    # runs are matched by the first word after "check": the script's labels and log names differ for
+    # intrusion logs (mvt_check_intrusion / mvt_check_intrusion_logs.log / mvt/intrusion_logs)
+    token = lambda name: name.split("_")[0]
+    failed: Dict[str, str] = {}
+    for n, line in iter_lines(ctx.p("logs/commands.tsv"), 16 * MiB):
+        cols = line.rstrip("\r\n").split("\t")
+        if len(cols) >= 4 and cols[3].startswith("mvt_check_") and cols[2].startswith("rc=") and cols[2] != "rc=0":
+            failed[token(cols[3][len("mvt_check_"):])] = cols[2]
     logs = ctx.p("logs")
     warn: List[Tuple[str, int, str]] = []
     if os.path.isdir(logs):
         for fn in sorted(os.listdir(logs)):
-            if not (fn.startswith("mvt_check") and fn.endswith(".log")):
+            if not (fn.startswith("mvt_check_") and fn.endswith(".log")):
                 continue
             rel = "logs/" + fn
-            for n, line in iter_lines(ctx.p(rel), 64 * MiB):
-                clean = re.sub(r"\x1b\[[0-9;]*m", "", line)
-                if re.search(r"\b(WARNING|CRITICAL)\b", clean) and not re.search(
-                        r"(?i)new version|update|download|indicators? (file|folder)|deprecat|no indicators|not found, skipping|"
-                        r"virustotal|could not find|unable to find|unknown|skipping|is not a valid|no such", clean):
-                    if len(warn) < 40:
-                        warn.append((rel, n, clean.strip()))
+            label = fn[len("mvt_check_"): -len(".log")]
+            area = "MVT check-" + label
+            recs = _mvt_log_records(ctx.p(rel))
+            if any(lvl.endswith(" ALERT") for _, lvl, _ in recs):
+                current_format = True
+            stops = [(n, msg) for n, lvl, msg in recs if lvl in ("FATAL", "CRITICAL")]
+            if token(label) in failed or stops:
+                why = stops[0][1] if stops else "see %s" % rel
+                f.note(area, "missing", "MVT did not finish (%s): %s" % (failed.get(token(label), "error"), why))
+            for n, lvl, msg in recs:
+                if lvl != "WARNING":
+                    continue
+                if re.search(r"(?i)no .*modules have been loaded", msg):
+                    f.note(area, "partial", msg)
+                elif not _MVT_NOISE.search(msg) and len(warn) < 40:
+                    warn.append((rel, n, msg))
     if warn:
-        f.add("MVT-WARNINGS", "MEDIUM", C_SPY, "MVT reported %d warning(s)" % len(warn),
-              "MVT heuristics or indicator checks printed warnings; review each line. " +
-              " | ".join(sanitize(w[2], 160) for w in warn[:5]),
-              evidence=[ctx.ev(r, n, l) for r, n, l in warn[:15]])
+        if current_format:
+            # MVT 2026.x reports its detections as alerts (above); what remains is about the run itself
+            f.add("MVT-WARNINGS", "INFO", C_COVERAGE, "MVT printed %d warning(s)" % len(warn),
+                  "Warnings about the MVT run (detections are listed as MVT alerts): " +
+                  " | ".join(sanitize(w[2], 160) for w in warn[:5]),
+                  evidence=[ctx.ev(r, n, l) for r, n, l in warn[:15]])
+        else:
+            f.add("MVT-WARNINGS", "MEDIUM", C_SPY, "MVT reported %d warning(s)" % len(warn),
+                  "Older MVT versions print heuristic detections as warnings; review each line. " +
+                  " | ".join(sanitize(w[2], 160) for w in warn[:5]),
+                  evidence=[ctx.ev(r, n, l) for r, n, l in warn[:15]])
+    for check, count in sorted(checks.items()):
+        if token(check) not in failed:
+            f.note("MVT check-%s" % check, "ok", "%d alert(s) or flagged record(s)" % count)
     ctx.inventory["mvt_detected_records"] = total
     if not os.path.isdir(root) or not os.listdir(root):
         f.note("MVT results", "missing", "no MVT output folder")

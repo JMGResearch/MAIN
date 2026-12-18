@@ -41,6 +41,13 @@ class IOSCaseTests(helpers.TempCase):
         self.assertEqual(helpers.rules_of(self.r_clean, "MEDIUM"), set())
         self.assertEqual(self.r_clean["errors"], [])
 
+    def test_profile_matched_by_identifier_and_payload_uuid(self):
+        # indicators name a profile by identifier or, as MVT's do, by payload UUID (any letter case);
+        # the UUID comes from the profile stub inside the backup
+        subjects = {f["subject"].lower() for f in self.r_inf["findings"] if f["rule"] == "IOS-IOC-PROFILE"}
+        self.assertIn("com.mdm.unknown.profile", subjects)
+        self.assertIn(F.PROFILE_UUID.lower(), subjects)
+
     def test_backup_was_read(self):
         # the proxy comes from preferences.plist inside the backup (found through Manifest.db)
         f = [x for x in self.r_inf["findings"] if x["rule"] == "IOS-PROXY"]

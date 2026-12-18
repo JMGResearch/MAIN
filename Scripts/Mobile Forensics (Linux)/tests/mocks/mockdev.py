@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Stand-in for the device tools the acquisition scripts call (adb, libimobiledevice, pymobiledevice3,
-mvt-android, mvt-ios), for end-to-end tests without a phone.
+androidqf, mvt-android, mvt-ios), for end-to-end tests without a phone.
 
-The tool is chosen by the name this file is run under (a symlink named adb, ideviceinfo, ...).
-Answers come from a synthetic case folder built by tests/fixtures.py (MOCK_DEVICE): the mock serves
-its files as if the phone produced them. Nothing here touches a real device or the network.
+The tool is chosen by the name this file is run under (a symlink named adb, ideviceinfo, ...), or by
+MOCK_TOOL for a wrapper script (the Android script resolves the androidqf path with readlink -f, so a
+symlink would lose its name). Answers come from a synthetic case folder built by tests/fixtures.py
+(MOCK_DEVICE): the mock serves its files as if the phone produced them. The androidqf stand-in copies
+the fixture's androidqf/ folder; it does not reproduce androidqf's own device queries. Nothing here
+touches a real device or the network.
 
 Environment: MOCK_DEVICE (fixture case folder, required), MOCK_ID (adb serial or iOS UDID),
-MOCK_LOG (file that records every call, optional), MOCK_UNHANDLED (file listing calls the mock
-did not recognize, optional).
+MOCK_TOOL (tool name, optional), MOCK_LOG (file that records every call, optional), MOCK_UNHANDLED
+(file listing calls the mock did not recognize, optional).
 """
 import glob
 import io
@@ -181,8 +184,9 @@ def adb_pull(remote: str, dest: str) -> int:
 
 
 def adb_bugreport(path: str) -> int:
-    """A bugreport zip whose main text holds the dumpsys sections (as dumpstate writes them)."""
-    parts = ["== dumpstate: 2026-12-10 13:00:00\n"]
+    """A bugreport zip whose main text holds the system properties and the dumpsys sections (as dumpstate writes them)."""
+    parts = ["== dumpstate: 2026-12-10 13:00:00\n",
+             "------ SYSTEM PROPERTIES (getprop) ------\n%s\n" % rd("device/getprop.txt").decode("utf-8", "replace")]
     for p in sorted(glob.glob(os.path.join(DEV, "dumpsys", "*.txt"))):
         name = os.path.basename(p)[:-4]
         with open(p, encoding="utf-8", errors="replace") as fh:
@@ -194,6 +198,38 @@ def adb_bugreport(path: str) -> int:
     with open(path, "wb") as fh:
         fh.write(buf.getvalue())
     out("Bug report copied to %s\n" % path)
+    return 0
+
+
+def adb_backup(args) -> int:
+    """adb backup -f FILE: the fixture's backup/backup.ab (an unencrypted backup the owner confirmed)."""
+    if "-f" not in args or args.index("-f") + 1 >= len(args):
+        sys.stderr.write("adb: backup needs -f FILE in this mock\n")
+        return 1
+    data = rd("backup/backup.ab") or b"ANDROID BACKUP\n5\n0\nnone\n"
+    with open(args[args.index("-f") + 1], "wb") as fh:
+        fh.write(data)
+    return 0
+
+
+def androidqf(args) -> int:
+    """androidqf -s SERIAL -o DIR [-v] [-fast]: copies the fixture's androidqf/ acquisition into DIR."""
+    if "-version" in args:
+        out("androidqf version v0.0.0-mock (stand-in for tests)\n")
+        return 0
+    if "-s" in args and args[args.index("-s") + 1] != MID:
+        sys.stderr.write("androidqf: device not found\n")
+        return 1
+    if "-o" not in args or args.index("-o") + 1 >= len(args):
+        return unhandled("androidqf", list(args))
+    src = os.path.join(DEV, "androidqf")
+    if not os.path.isdir(src):
+        sys.stderr.write("androidqf: the fixture has no androidqf/ folder\n")
+        return 1
+    dest = args[args.index("-o") + 1]
+    os.makedirs(dest, exist_ok=True)
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+    out("Started new acquisition in %s (mock)\nAcquisition completed.\n" % dest)
     return 0
 
 
@@ -228,6 +264,8 @@ def adb(args) -> int:
         return adb_pull(rest[0], rest[1])
     if cmd == "bugreport":
         return adb_bugreport(a[1])
+    if cmd == "backup":
+        return adb_backup(a[1:])
     return unhandled("adb", a)
 
 
@@ -380,7 +418,7 @@ def pymobiledevice3(args) -> int:
 
 
 def main() -> int:
-    tool = os.path.basename(sys.argv[0])
+    tool = os.environ.get("MOCK_TOOL") or os.path.basename(sys.argv[0])
     args = sys.argv[1:]
     log_call(tool, args)
     if not DEV or not os.path.isdir(DEV):
@@ -388,6 +426,8 @@ def main() -> int:
         return 1
     if tool == "adb":
         return adb(args)
+    if tool == "androidqf":
+        return androidqf(args)
     if tool in ("mvt-android", "mvt-ios"):
         return mvt(tool, args)
     if tool == "idevice_id":

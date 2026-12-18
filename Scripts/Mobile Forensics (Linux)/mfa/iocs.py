@@ -123,7 +123,7 @@ class IOCSet:
 
     # ------------------------------------------------------------- loading
     def _add(self, kind: str, value: str, ref: str) -> None:
-        if kind in ("domain", "sha256", "sha1", "md5", "email", "app_id", "cert_sha256", "cert_sha1"):
+        if kind in ("domain", "sha256", "sha1", "md5", "email", "app_id", "cert_sha256", "cert_sha1", "profile_id"):
             value = value.strip().lower()
         else:
             value = value.strip()
@@ -297,7 +297,7 @@ class IOCSet:
     def match_exact(self, kind: str, value: str) -> Optional[List[str]]:
         if not value:
             return None
-        if kind in ("app_id", "email", "cert_sha256", "cert_sha1", "sha256", "sha1", "md5"):
+        if kind in ("app_id", "email", "cert_sha256", "cert_sha1", "sha256", "sha1", "md5", "profile_id"):
             value = value.lower()
         return self.values[kind].get(value)
 
