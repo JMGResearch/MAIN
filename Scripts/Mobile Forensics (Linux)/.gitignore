@@ -1,0 +1,8 @@
+# case folders hold device identifiers (serials, IMEI, MAC addresses): never commit them
+cases/
+*.tar.gz
+*.tar.gz.sha256
+
+# Python bytecode written when the analyzer or tests run
+__pycache__/
+*.pyc
