@@ -1,0 +1,15 @@
+# case folders hold a firewall's accounts, addresses, logs and disks: never commit them
+cases/
+*.tar.gz
+*.tar.gz.sha256
+*.manifest.sha256
+*.img
+*.img.zst
+
+# downloaded packages and stick images of xgs_make_usb.sh
+packages/
+*.deb
+
+# Python bytecode written when the analyzer or tests run
+__pycache__/
+*.pyc

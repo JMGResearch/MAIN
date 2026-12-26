@@ -1,0 +1,120 @@
+"""Command lines, safety checks and portability of the shell scripts."""
+import os
+import re
+import shutil
+import subprocess
+import unittest
+
+import fakefw
+import helpers as H
+from xgs_unpack import Parser
+
+BUILDER = os.path.join(H.ROOT, "xgs_make_usb.sh")
+COLLECT = os.path.join(H.ROOT, "xgs_collect.sh")
+SHELL_SCRIPTS = [H.FORENSIC, BUILDER, COLLECT, os.path.join(H.ROOT, "usb", "imager.sh")]
+
+
+def text(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def bash(*args, **kw):
+    p = subprocess.run(["bash"] + [str(a) for a in args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, **kw)
+    return p.returncode, p.stdout
+
+
+class ScriptTests(H.TempCase):
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck is not installed")
+    def test_shellcheck(self):
+        p = subprocess.run(["shellcheck", "-S", "warning"] + SHELL_SCRIPTS, stdout=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.stdout, "")
+
+    def test_wrong_usage_changes_nothing(self):
+        there = os.path.join(self.tmp, "there")
+        os.makedirs(there)
+        for args in ([], ["--host", "a", "--console", "b"], ["--host", "a", "--usb"], ["--usb", "--image", H.FORENSIC], ["--image", "/nope"], ["--root", "/nope"], ["--root", "/"],
+                     ["--import", "/nope"], ["--root", there, "--quick"], ["--host", "a", "--ioc", "/nope"], ["--host", "a", "--yara", "/nope"], ["--host", "a", "--baseline", "/nope"],
+                     ["--host", "a", "--ioc-dir", there], ["--host", "a", "--note", "x\ny"], ["--host", "a", "--unknown"]):
+            rc, out = bash(H.FORENSIC, *args, "-o", os.path.join(self.tmp, "out"))
+            self.assertEqual(rc, 2, (args, out[-300:]))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "out")))
+
+    def test_help_lists_every_option(self):
+        for script in (H.FORENSIC, BUILDER):
+            rc, out = bash(script, "--help")
+            self.assertEqual(rc, 0)
+            body = text(script)
+            options = set(re.findall(r"(--[a-z][a-z-]+)", "\n".join(re.findall(r"(?m)^    (-[-a-z|]+)\)", body))))
+            self.assertGreater(len(options), 8)
+            self.assertEqual({o for o in options if o not in out} - {"--in-namespace"}, set(), script)
+
+    def test_readme_mentions_every_option(self):
+        readme = text(os.path.join(H.ROOT, "README.md"))
+        for script in (H.FORENSIC, BUILDER):
+            for o in re.findall(r"(?m)^ .{0,8}(--[a-z][a-z-]+)", bash(script, "--help")[1]):
+                self.assertTrue(o == "--help" or o in readme, o)
+
+    def test_stick_gets_the_whole_toolkit(self):
+        copied = set(re.search(r"(?m)^for f in (README\.md .*); do$", text(BUILDER)).group(1).split())
+        there = {n for n in os.listdir(H.ROOT) if not n.startswith((".", "__")) and n not in ("tests", "cases")}
+        self.assertEqual(copied, there)
+
+    def test_builder_refuses_wrong_targets(self):
+        plain = os.path.join(self.tmp, "plain")
+        with open(plain, "wb") as fh:
+            fh.write(b"keep me" * 1000)
+        before = fakefw.digest(plain)
+        cases = [([], 2), (["--unknown"], 2), (["/dev/a", "/dev/b"], 2), (["--serial-speed", "x", plain], 2), (["--wait", "-1", plain], 2), ([plain], 1), (["/dev/null"], 1),
+                 (["--image", plain, "--size", "8G"], 1), (["--image", plain + "2"], 1), (["--image", plain + "2", plain], 1)]
+        if fakefw.able():
+            loop = fakefw.sh("losetup", "--find", "--show", plain).decode().strip()
+            cases += [(["--yes", loop], 1), (["--yes", "--any-disk", loop], 1)]      # not a USB disk; too small
+        try:
+            for args, want in cases:
+                rc, out = bash(BUILDER, *args)
+                self.assertEqual(rc, want, (args, out[-300:]))
+        finally:
+            if fakefw.able():
+                fakefw.sh("losetup", "--detach", loop)
+        self.assertEqual(fakefw.digest(plain), before)
+        self.assertFalse(os.path.exists(plain + "2"))
+
+    @unittest.skipUnless(shutil.which("busybox"), "busybox is not installed")
+    def test_collector_gives_the_same_result_in_every_shell(self):
+        tree = fakefw.build(os.path.join(self.tmp, "fw"), True).root
+        shells = [s for s in (["dash"], ["bash", "--posix"], ["busybox", "ash"], ["ksh"]) if shutil.which(s[0])]
+        self.assertGreater(len(shells), 1)
+        out = {}
+        for sh in shells:
+            env = dict(os.environ, XC_ROOT=tree, XC_MODE="full", XC_LOGS="all", XC_NONCE="abcdefgh")
+            data = subprocess.run(sh + [COLLECT], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+            parser = Parser("abcdefgh")
+            secs = [v for k, v in parser.feed(data) if k == "section"]
+            self.assertEqual({s.state for s in secs}, {"ok"}, sh)
+            out[sh[0]] = {s.name: s.data for s in secs if not s.name.startswith("device/time") and s.name != "device/collector"}
+        first = out.pop(shells[0][0])
+        self.assertGreater(len(first), 20)
+        for name, other in out.items():
+            self.assertEqual({k for k in first.keys() | other.keys() if first.get(k) != other.get(k)}, set(), name)
+
+    def test_collector_writes_nothing_and_names_no_mount_point(self):
+        tree = fakefw.build(os.path.join(self.tmp, "fw2"), True).root if shutil.which("busybox") else self.tmp
+
+        def listing():
+            return sorted((os.path.join(d, n), os.lstat(os.path.join(d, n)).st_mtime_ns) for d, ds, fs in os.walk(tree) for n in ds + fs)
+        before = listing()
+        data = subprocess.run(["sh", COLLECT], env=dict(os.environ, XC_ROOT=tree + "/", XC_NONCE="abcdefgh"), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True).stdout
+        self.assertEqual(listing(), before)
+        self.assertNotIn(tree.encode(), data)
+
+    def test_collector_has_no_command_that_changes_the_firewall(self):
+        body = "\n".join(line for line in text(COLLECT).split("\n") if not line.lstrip().startswith("#"))
+        for word in ("rm", "mv", "cp", "mkdir", "touch", "chmod", "chown", "kill", "reboot", "mount", "insmod", "rmmod", "modprobe", "wget", "curl", "tar"):
+            self.assertNotRegex(body, r"(?m)(^|[;|&(]|\bdo|\bthen|\belse)\s*%s\s" % word, word)
+        self.assertEqual(sorted(set(re.findall(r">>?\s*([^&\s;)|\\]+)", re.sub(r"'[^']*'", "''", body))) - {"/dev/null"}), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

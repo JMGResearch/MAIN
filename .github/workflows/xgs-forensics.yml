@@ -1,0 +1,59 @@
+# Tests for Scripts/Sophos XGS Forensics (Linux): the collector, the live session, disk copies and the
+# analyzer, against a made-up firewall (no appliance, no connection to one). They need root for
+# namespaces, loop devices and read-only mounts. The "stick" job builds the boot stick from Ubuntu
+# packages and starts it in virtual machines (BIOS, UEFI, Secure Boot).
+# Runs on pull requests that touch that folder, or by hand (Actions > xgs-forensics > Run workflow).
+name: xgs-forensics
+
+on:
+  pull_request:
+    paths:
+      - "Scripts/Sophos XGS Forensics (Linux)/**"
+      - ".github/workflows/xgs-forensics.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: "Scripts/Sophos XGS Forensics (Linux)"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
+          - os: ubuntu-24.04
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends busybox-static dash yara shellcheck zstd fdisk e2fsprogs openssh-client
+      - name: Unit and end-to-end tests
+        run: sudo env "PATH=$PATH" PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -t tests -v
+      - name: Python 3.8 compatibility
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install --quiet vermin
+          vermin -t=3.8- --no-tips --violations --eval-annotations xfa xgs_analyzer.py xgs_disk.py xgs_session.py xgs_unpack.py tests
+
+  stick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static yara zstd fdisk e2fsprogs dosfstools mtools cpio kmod grub-common xz-utils qemu-system-x86 ovmf
+      - name: Build the stick, start it, analyze what it brings back
+        run: sudo env XGS_TEST_STICK="$RUNNER_TEMP/packages" PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -t tests -p test_stick.py -v
