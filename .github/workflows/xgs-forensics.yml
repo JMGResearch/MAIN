@@ -15,6 +15,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_DEFAULT_HASH: sha256   # this repository has SHA-256 commit IDs; checkout would set up a SHA-1 copy
+
 defaults:
   run:
     working-directory: "Scripts/Sophos XGS Forensics (Linux)"
