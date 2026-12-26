@@ -104,6 +104,9 @@ cp /bin/busybox /tmp/.cache/sleep; /tmp/.cache/sleep 5001 & sleep 1; rm /tmp/.ca
 cp /bin/busybox /usr/libexec/sleep; /usr/libexec/sleep 5002 & sleep 1; rm /usr/libexec/sleep
 LD_PRELOAD=/lib/libsophos.so /bin/sleep 5003 &
 nc -l -p 9999 &
+# a file system of its own, with a named pipe that stops every program that opens it
+mkdir -p /static/more; mount -t tmpfs none /static/more; mkfifo /static/more/a_pipe
+echo 'LD_PRELOAD=/tmp/.d/more.so /bin/true' >/static/more/run.sh
 """
 PSQL = """#!/bin/sh
 for q; do :; done

@@ -196,7 +196,9 @@ class StickTests(H.TempCase):
                 p = subprocess.run(["bash", at + "/toolkit/xgs_forensic.sh", "--usb", at] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
                 self.assertEqual(p.returncode, 1)
                 self.assertIn("is on the boot stick", p.stdout)
-            p = subprocess.run(["bash", at + "/toolkit/xgs_forensic.sh", "--usb", at, "-c", "home", "--no-clamav", "--skip-analysis", "--no-carve", "--skip-verify"], cwd=at, env=dict(os.environ, HOME=self.tmp),
+            # with sudo the case would go to the home folder of the person who runs the tests
+            env = dict({k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, HOME=self.tmp)
+            p = subprocess.run(["bash", at + "/toolkit/xgs_forensic.sh", "--usb", at, "-c", "home", "--no-clamav", "--skip-analysis", "--no-carve", "--skip-verify"], cwd=at, env=env,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
             self.assertEqual(p.returncode, 0, p.stdout[-2000:])
             self.assertTrue(os.path.isfile(self.tmp + "/cases/home/SHA256SUMS"))

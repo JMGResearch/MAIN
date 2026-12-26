@@ -34,7 +34,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.0
+XC_VER=1.1.1
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -144,6 +144,24 @@ xc_roots() {
   awk '$2 != "/" && $3 ~ /^(ext[234]|xfs|btrfs|squashfs|overlay|tmpfs|ramfs|rootfs|vfat|f2fs|jffs2|ubifs|reiserfs|iso9660)$/ &&
        $2 !~ /^\/(proc|sys)(\/|$)/ && !($2 in s) { s[$2] = 1; print $2 }' /proc/mounts
 }
+
+# xc_with PATTERN DIR... : names of the regular files in these folders that contain PATTERN. Not
+# "grep -r": in BusyBox that follows links and waits forever at a named pipe.
+# shellcheck disable=SC2086
+xc_with() {
+  xc_pat=$1; shift
+  for xc_m in "$@"; do
+    [ -d "$XC_ROOT/$xc_m" ] && xc_own "$XC_ROOT/$xc_m" || continue
+    {
+      find "$XC_ROOT/$xc_m/" $XC_XDEV -type f -print0
+      # file systems mounted further down
+      [ -n "$XC_ROOT" ] || xc_roots | grep "^/$xc_m/" | while IFS= read -r xc_r; do find "$xc_r" $XC_XDEV -type f -print0; done
+    } 2>/dev/null | xc_to 60 xargs -0 -r grep -lE "$xc_pat" 2>/dev/null
+  done
+}
+# Is it a compiled program? Text files are not told apart by zero bytes: a shell ignores those, so a
+# script could hide behind one. For the same reason grep gets -a where it prints lines.
+xc_elf() { [ "$(head -c 4 <"$1" | tr -d '\177')" = ELF ]; }
 
 # ------------------------------------------------------------------ device
 xc_when() { date -u '+%Y-%m-%dT%H:%M:%SZ'; date; cat /proc/uptime; }
@@ -279,13 +297,11 @@ xc_keys() {
       # shellcheck disable=SC2086
       find "$xc_m" $XC_XDEV -type f \( -name 'authorized_keys*' -o -name agent_keys -o -name new_keys \) 2>/dev/null
     done
-    for xc_m in etc root home conf static scripts; do
-      [ -d "$XC_ROOT/$xc_m" ] && xc_own "$XC_ROOT/$xc_m" && xc_to 60 grep -rlE '^(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+) AAAA' "$XC_ROOT/$xc_m" 2>/dev/null
-    done
+    xc_with '^(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+) AAAA' etc root home conf static scripts
   } | sort -u | head -n 200 | while IFS= read -r xc_f; do
     printf 'file %s\n' "$(ls -ln "$xc_f" | xc_path)"
     printf '==> %s <==\n' "${xc_f#"$XC_ROOT"}"
-    grep -E '(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+) AAAA' "$xc_f" | head -n 50 | cut -c1-2000
+    grep -aE '(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp[0-9]+|sk-[a-z0-9@.-]+) AAAA' "$xc_f" | head -n 50 | cut -c1-2000
   done
 }
 xc_profiles() {
@@ -311,8 +327,8 @@ xc_init() {
 xc_preload() {
   xc_show "$XC_ROOT"/etc/ld.so.preload "$XC_ROOT"/etc/ld.so.conf "$XC_ROOT"/etc/ld.so.conf.d/*
   echo '--- scripts that mention LD_PRELOAD'
-  for xc_m in etc scripts static conf bin sbin usr/bin usr/sbin usr/local lib/init root; do
-    [ -d "$XC_ROOT/$xc_m" ] && xc_own "$XC_ROOT/$xc_m" && xc_to 60 grep -rnI LD_PRELOAD "$XC_ROOT/$xc_m" 2>/dev/null
+  xc_with LD_PRELOAD etc scripts static conf bin sbin usr/bin usr/sbin usr/local lib/init root | while IFS= read -r xc_f; do
+    xc_elf "$xc_f" || grep -aHn LD_PRELOAD "$xc_f" | head -n 20
   done | xc_path0 | tr -cd '\11\12\40-\176' | cut -c1-400 | head -n 300
 }
 

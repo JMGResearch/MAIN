@@ -86,6 +86,10 @@ class LiveTests(H.TempCase):
                           "FILE-TWIN", "FILE-TEMP-HIDDEN", "SUID-ODD", "LOG-COMMAND", "LOG-SSH-PUBLIC", "YARA", "VULN"} - H.rules_of(res), set())
         # a program that was deleted while it ran is copied out of memory and compared with the list
         self.assertTrue([t for t in H.titles(res, "FILE-IOC") if t.endswith("/exe")], H.titles(res, "FILE-IOC"))
+        # searched past the named pipe, on the mounted file system, and without BusyBox's own programs
+        self.assertRegex(self.read("bad", "collected/persist/preload.txt"), r"(?m)^/static/more/run\.sh:1:LD_PRELOAD=")
+        self.assertNotRegex(self.read("bad", "collected/persist/preload.txt"), r"(?m)^/bin/")
+        self.assertIn("/static/more/run.sh", {f["subject"] for f in res["findings"] if f["rule"] == "LIB-SCRIPT"})
         yara = [f for f in res["findings"] if f["rule"] == "YARA"]
         self.assertTrue(all(f["subject"].startswith(("pulled/", "/")) and self.tmp not in f["subject"] for f in yara), yara)
 

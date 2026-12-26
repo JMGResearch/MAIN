@@ -45,7 +45,8 @@ class Context:
         return os.path.isfile(self.p(self.rel(section)))
 
     def sec(self, section: str, limit: int = 256 * MiB) -> str:
-        return read_text(self.p(self.rel(section)), limit)
+        """Text of a section. Zero bytes are dropped: shells and most programs ignore them, so they must not hide a line here."""
+        return read_text(self.p(self.rel(section)), limit).replace("\0", "")
 
     def ev(self, section: str, line: int = 0, text: str = "") -> Evidence:
         return Evidence(self.rel(section), line, text)

@@ -32,6 +32,15 @@ class CaseTests(H.TempCase):
         self.assertEqual(res["device"]["firmware"], "SFOS 23.0.1 MR-1-Build612")
         self.assertEqual(res["device"]["last_start"], "2025-12-15T08:00:00Z")
 
+    def test_zero_bytes_hide_nothing(self):
+        """A shell ignores them, so a script or a list with a few of them still works."""
+        found = {}
+        for name, change in (("without", str), ("with", lambda t: t.replace("\n", "\0\n\0").replace("e", "e\0"))):
+            s = {k: change(v if isinstance(v, str) else "\n".join(v) + "\n") for k, v in H.infected().items()}
+            res, _ = self.case("zero_" + name, s, extra=H.INFECTED_EXTRA, session={"prompt": "", "status": "complete"})
+            found[name] = {(f["rule"], f["subject"]) for f in res["findings"]}
+        self.assertEqual(found["with"], found["without"])
+
     def test_every_rule_fires(self):
         res, rc = self.case("bad", H.infected(), "--fail-on", "HIGH", extra=H.INFECTED_EXTRA, session={"prompt": "", "status": "complete"})
         self.assertEqual(res["errors"], [])

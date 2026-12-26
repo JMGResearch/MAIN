@@ -81,22 +81,35 @@ class ScriptTests(H.TempCase):
         self.assertFalse(os.path.exists(plain + "2"))
 
     @unittest.skipUnless(shutil.which("busybox"), "busybox is not installed")
-    def test_collector_gives_the_same_result_in_every_shell(self):
-        tree = fakefw.build(os.path.join(self.tmp, "fw"), True).root
-        shells = [s for s in (["dash"], ["bash", "--posix"], ["busybox", "ash"], ["ksh"]) if shutil.which(s[0])]
-        self.assertGreater(len(shells), 1)
-        out = {}
-        for sh in shells:
-            env = dict(os.environ, XC_ROOT=tree, XC_MODE="full", XC_LOGS="all", XC_NONCE="abcdefgh")
-            data = subprocess.run(sh + [COLLECT], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
-            parser = Parser("abcdefgh")
-            secs = [v for k, v in parser.feed(data) if k == "section"]
+    def test_collector_gives_the_same_result_everywhere(self):
+        """In every shell, and with the tools of a workstation or BusyBox's own, as on a firewall. Only the spacing may differ."""
+        tree = fakefw.build(os.path.join(self.tmp, "fw"), True)
+        os.mkfifo(tree.p("etc/a_pipe"))             # stops every program that opens it
+        tree.link("etc/way_out", COLLECT)           # leads out of the firewall, to a file that mentions LD_PRELOAD
+        tree.file("root/start.sh", "LD_PRELOAD=/usr/lib/a.so /bin/true\n")
+        tree.file("root/zero.sh", b"#!/bin/sh\n\0\nLD_PRELOAD=/usr/lib/b.so /bin/true\n")        # a zero byte makes Linux tools call a file binary
+        tree.file("home/authorized_keys", b"\0\n" + fakefw.ssh_key("zero", "zero@test").encode())
+        applets = os.path.join(self.tmp, "applets")
+        os.mkdir(applets)
+        for a in fakefw.sh(fakefw.busybox(), "--list").decode().split():
+            os.symlink(fakefw.busybox(), os.path.join(applets, a))
+        runs = [(sh, os.environ["PATH"]) for sh in (["dash"], ["bash", "--posix"], ["ksh"]) if shutil.which(sh[0])]
+        self.assertTrue(runs)
+        runs.append(([fakefw.busybox(), "ash"], applets))
+        first = None
+        for sh, path in runs:
+            env = dict(os.environ, PATH=path, XC_ROOT=tree.root, XC_MODE="full", XC_LOGS="all", XC_NONCE="abcdefgh")
+            data = subprocess.run([shutil.which(sh[0])] + sh[1:] + [COLLECT], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=50).stdout
+            secs = [v for k, v in Parser("abcdefgh").feed(data) if k == "section"]
             self.assertEqual({s.state for s in secs}, {"ok"}, sh)
-            out[sh[0]] = {s.name: s.data for s in secs if not s.name.startswith("device/time") and s.name != "device/collector"}
-        first = out.pop(shells[0][0])
-        self.assertGreater(len(first), 20)
-        for name, other in out.items():
-            self.assertEqual({k for k in first.keys() | other.keys() if first.get(k) != other.get(k)}, set(), name)
+            out = {s.name: [line.split() for line in s.data.splitlines()] for s in secs if not s.name.startswith("device/time") and s.name != "device/collector"}
+            first = first or out
+            self.assertGreater(len(out), 20)
+            self.assertEqual({k for k in first.keys() | out.keys() if first.get(k) != out.get(k)}, set(), sh)
+            found = [line[0].split(b":")[0] for line in out["persist/preload"] if line and b"LD_PRELOAD=" in line[0]]
+            self.assertLessEqual({b"/root/start.sh", b"/root/zero.sh"}, set(found), sh)
+            self.assertIn([b"zero@test"], [line[2:] for line in out["access/ssh_keys"]], sh)
+            self.assertFalse([f for f in found if f.startswith((b"/bin/", b"/etc/way_out"))], sh)
 
     def test_collector_writes_nothing_and_names_no_mount_point(self):
         tree = fakefw.build(os.path.join(self.tmp, "fw2"), True).root if shutil.which("busybox") else self.tmp

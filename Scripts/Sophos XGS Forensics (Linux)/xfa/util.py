@@ -80,7 +80,7 @@ def file_looks_text(path: str) -> bool:
 
 
 def iter_lines(path: str, max_bytes: int = DEFAULT_TEXT_LIMIT) -> Iterator[Tuple[int, str]]:
-    """Yield (line_number, line) for a text file, stopping after max_bytes."""
+    """Yield (line_number, line) for a text file, without zero bytes, stopping after max_bytes."""
     try:
         fh = open(path, "rb")
     except OSError:
@@ -91,7 +91,7 @@ def iter_lines(path: str, max_bytes: int = DEFAULT_TEXT_LIMIT) -> Iterator[Tuple
             read += len(raw)
             if read > max_bytes:
                 return
-            yield n, raw.decode("utf-8", "replace").rstrip("\r\n")
+            yield n, raw.decode("utf-8", "replace").replace("\0", "").rstrip("\r\n")
 
 
 def rel(path: str, root: str) -> str:
