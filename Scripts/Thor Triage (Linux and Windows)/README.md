@@ -111,7 +111,7 @@ Command lines from all of these are tested for common attack patterns, also insi
 - **VirusTotal**: looks up the most suspicious files. Only SHA256 hashes are sent, never files. On Linux, save your key once where only root can read it: start this, paste the key and press Enter. It does not show on the screen.
 
   ```
-  read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
+  printf 'Paste the key, then press Enter (it stays invisible): '; read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
   ```
 
   On Windows, set the environment variable `VT_API_KEY`.

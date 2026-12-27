@@ -30,7 +30,7 @@ line, and are compared with everything that was collected:
 VirusTotal lookups need a key and only ever send SHA256 hashes, never files. Save
 the key once, where only root can read it. Start this, paste the key, press Enter:
 
-    read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
+    printf 'Paste the key, then press Enter (it stays invisible): '; read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
 
 The environment variable VT_API_KEY works too, and comes first.
 
