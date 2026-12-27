@@ -5,7 +5,8 @@ xgs_forensic.sh runs this for you (as root, in a mount namespace of its own, so 
 vanish when it ends). Steps:
 
   verify   compare the image files with the hashes the boot stick wrote down
-  prepare  find the partitions, mount them read-only, and build one tree that looks like the firewall
+  prepare  find the file systems, also those the partition table does not mention, mount them
+           read-only, and build one tree that looks like the firewall
   search   look for indicators on the whole disk, and recover deleted programs and scripts
   pull     copy the files the checks find suspicious into the case
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import bz2
+import errno
 import gzip
 import hashlib
 import json
@@ -44,7 +46,13 @@ from xfa.util import MiB, human_bytes, parse_colon_kv, read_text, sanitize  # no
 
 MOUNTABLE = ("ext", "xfs", "btrfs", "squashfs", "erofs", "f2fs", "vfat", "iso9660")
 MAX_CARVED, MAX_CARVED_BYTES, MAX_ELF = 4000, 4 << 30, 64 * MiB
-MAX_NESTED = 6
+MAX_NESTED, MAX_UNLISTED = 6, 64
+# where a file system has its mark, counted from its first byte
+MARKS = (("ext", 1080, b"\x53\xef"), ("vfat", 82, b"FAT32   "), ("vfat", 54, b"FAT16   "), ("vfat", 54, b"FAT12   "),
+         ("xfs", 0, b"XFSB"), ("squashfs", 0, b"hsqs"), ("erofs", 1024, b"\xe2\xe1\xf5\xe0"), ("f2fs", 1024, b"\x10\x20\xf5\xf2"),
+         ("btrfs", 65600, b"_BHRfS_M"), ("iso9660", 32769, b"CD001"), ("luks", 0, b"LUKS\xba\xbe"), ("swap", 4086, b"SWAPSPACE2"))
+# folders of a running firewall that are file systems of their own
+PLACES = ("boot", "conf", "content", "var", "static", "sdisk")
 
 
 def say(text: str) -> None:
@@ -77,6 +85,12 @@ def fields(line: str) -> Dict[str, str]:
 def evidence_disks(folder: str) -> List[Dict[str, str]]:
     text = read_text(os.path.join(folder, "evidence.txt"), 4 * MiB)
     return [fields(line) for line in text.split("\n") if line.startswith("disk: ")]
+
+
+def sector_size(folder: str, disk: str) -> int:
+    """The disk's sector size as dc3dd found it when it made the copy, or 0. A partition table counts in it."""
+    m = re.search(r"^sector size: (\d+) bytes", read_text(os.path.join(folder, disk + ".dc3dd.log"), MiB), re.M) if folder else None
+    return int(m.group(1)) if m and int(m.group(1)) in (512, 1024, 2048, 4096) else 0
 
 
 def cmd_verify(a) -> int:
@@ -117,6 +131,7 @@ class Part:
         self.disk, self.name, self.start, self.size, self.ptype, self.label = disk, name, start, size, ptype, label
         self.kind, self.detail, self.role, self.mnt, self.dev = "", "", "", "", ""
         self.fs_start = start       # differs from start when the file system sits behind a RAID header
+        self.used, self.written, self.last, self.ident = "", 0, "", b""         # what its header says
 
 
 def at(fh, off: int, n: int) -> bytes:
@@ -128,13 +143,36 @@ def le(b: bytes, off: int, n: int) -> int:
     return int.from_bytes(b[off:off + n], "little")
 
 
-def read_table(fh, disk: str, size: int) -> Tuple[str, List[Part]]:
-    """(scheme, partitions). A disk without a table is returned as one partition."""
+def read_table(fh, disk: str, size: int, unit: int = 0) -> Tuple[str, List[Part]]:
+    """(scheme, partitions). A disk without a table is returned as one partition. unit: the disk's sector size,
+    if known. A GPT shows it by where it lies; an MBR does not, so the size with which more partitions make
+    sense is taken."""
     out: List[Part] = []
 
     def add(n: int, start: int, length: int, ptype: str, label: str = "") -> None:
         if start > 0 and length > 0 and start < size and len(out) < 128:
             out.append(Part(disk, "%s%s%d" % (disk, "p" if disk[-1:].isdigit() else "", n), start, min(length, size - start), ptype, label))
+
+    def read_mbr(sector: int) -> List[Part]:
+        n_log = 5
+        out.clear()
+        for i in range(4):
+            e = mbr[446 + 16 * i:462 + 16 * i]
+            kind, first, count = e[4], le(e, 8, 4), le(e, 12, 4)
+            if kind in (5, 0x0F, 0x85):
+                base = nxt = first
+                for _ in range(64):                 # chain of logical partitions
+                    b = at(fh, nxt * sector, 512)
+                    if b[510:512] != b"\x55\xaa":
+                        break
+                    add(n_log, (nxt + le(b, 454, 4)) * sector, le(b, 458, 4) * sector, "%02x" % b[450])
+                    n_log += 1
+                    if le(b, 470, 4) == 0 or b[466] not in (5, 0x0F, 0x85):
+                        break
+                    nxt = base + le(b, 470, 4)
+            elif kind:
+                add(i + 1, first * sector, count * sector, "%02x" % kind)
+        return list(out)
     for sector in (512, 4096):
         for hdr_at in (sector, size - sector):      # the second one is the backup at the end of the disk
             h = at(fh, hdr_at, 92) if size >= 3 * sector else b""
@@ -153,25 +191,10 @@ def read_table(fh, disk: str, size: int) -> Tuple[str, List[Part]]:
                 return "GPT%s" % ("" if hdr_at == sector else " (backup copy)"), out
     mbr = at(fh, 0, 512)
     if mbr[510:512] == b"\x55\xaa" and mbr[54:57] != b"FAT" and mbr[82:85] != b"FAT":
-        n_log = 5
-        for i in range(4):
-            e = mbr[446 + 16 * i:462 + 16 * i]
-            kind, first, count = e[4], le(e, 8, 4), le(e, 12, 4)
-            if kind in (5, 0x0F, 0x85):
-                base = nxt = first
-                for _ in range(64):                 # chain of logical partitions
-                    b = at(fh, nxt * 512, 512)
-                    if b[510:512] != b"\x55\xaa":
-                        break
-                    add(n_log, (nxt + le(b, 454, 4)) * 512, le(b, 458, 4) * 512, "%02x" % b[450])
-                    n_log += 1
-                    if le(b, 470, 4) == 0 or b[466] not in (5, 0x0F, 0x85):
-                        break
-                    nxt = base + le(b, 470, 4)
-            elif kind:
-                add(i + 1, first * 512, count * 512, "%02x" % kind)
-        if out:
-            return "MBR", out
+        tries = [read_mbr(x) for x in ((unit,) if unit else (512, 4096))]
+        best = max(tries, key=lambda t: sum(identify(fh, p.start, p.size)[0] not in ("unknown", "empty", "encrypted") for p in t))
+        if best:
+            return "MBR", best
     return "none", [Part(disk, disk, 0, size)]
 
 
@@ -192,11 +215,10 @@ def identify(fh, off: int, size: int, deep: bool = True) -> Tuple[str, str]:
         compat, incompat = le(ext, 92, 4), le(ext, 96, 4)
         v = "ext4" if incompat & 0x3C0 else "ext3" if compat & 4 else "ext2"
         return "ext", v + (" " + repr(ext[120:136].split(b"\0")[0].decode("latin-1")) if ext[120:121] != b"\0" else "")
-    for kind, where, magic in (("xfs", 0, b"XFSB"), ("squashfs", 0, b"hsqs"), ("erofs", 1024, b"\xe2\xe1\xf5\xe0"), ("f2fs", 1024, b"\x10\x20\xf5\xf2"),
-                               ("btrfs", 65600, b"_BHRfS_M"), ("iso9660", 32769, b"CD001"), ("ntfs", 3, b"NTFS    "), ("swap", 4086, b"SWAPSPACE2"),
-                               ("luks", 0, b"LUKS\xba\xbe"), ("cramfs", 0, b"\x45\x3d\xcd\x28"), ("cpio", 0, b"070701"), ("cpio", 0, b"070702"),
-                               ("gzip", 0, b"\x1f\x8b\x08"), ("xz", 0, b"\xfd7zXZ\0"), ("bzip2", 0, b"BZh"), ("zstd", 0, b"\x28\xb5\x2f\xfd"),
-                               ("lz4", 0, b"\x02\x21\x4c\x18"), ("lz4", 0, b"\x04\x22\x4d\x18"), ("lzma", 0, b"\x5d\0\0")):
+    for kind, where, magic in MARKS[4:] + (
+            ("ntfs", 3, b"NTFS    "), ("cramfs", 0, b"\x45\x3d\xcd\x28"), ("cpio", 0, b"070701"), ("cpio", 0, b"070702"),
+            ("gzip", 0, b"\x1f\x8b\x08"), ("xz", 0, b"\xfd7zXZ\0"), ("bzip2", 0, b"BZh"), ("zstd", 0, b"\x28\xb5\x2f\xfd"),
+            ("lz4", 0, b"\x02\x21\x4c\x18"), ("lz4", 0, b"\x04\x22\x4d\x18"), ("lzma", 0, b"\x5d\0\0")):
         if where + len(magic) <= size and at(fh, off + where, len(magic)) == magic:
             return kind, ""
     if h[510:512] == b"\x55\xaa" and (h[82:87] == b"FAT32" or h[54:58] == b"FAT1"):
@@ -219,18 +241,168 @@ def identify(fh, off: int, size: int, deep: bool = True) -> Tuple[str, str]:
     return "unknown", "content not recognized"
 
 
-def role_of(root: str) -> Optional[str]:
-    """Where a file system belongs in the firewall's tree, judged by what is in it. Only the folder names
-    that were published for Sophos Firewall are used; anything else gets a folder of its own."""
+class Header:
+    """What the header of a file system says. size 0 = it makes no sense, so these are only bytes that look like
+    one. gone = the header is there, but the file system is not: a copy, or a leftover."""
+    def __init__(self, fh, kind: str, off: int):
+        self.size, self.ident, self.gone, self.used, self.written, self.last = 0, b"", False, "", 0, ""
+        h = at(fh, off, 4096)
+        if len(h) == 4096:
+            getattr(self, kind)(fh, off, h)
+
+    def ext(self, fh, off: int, h: bytes) -> None:
+        s = h[1024:]
+        shift, wide = le(s, 24, 4), le(s, 96, 4) & 0x80
+        # the number at 90 is not 0 in the spare copies of this header, which lie in the middle of the file system
+        if shift > 6 or not le(s, 0, 4) or not le(s, 32, 4) or not le(s, 40, 4) or le(s, 20, 4) > 1 or le(s, 76, 4) > 1 or le(s, 90, 2):
+            return
+        bs = 1024 << shift
+        self.size, self.ident = (le(s, 4, 4) | (le(s, 336, 4) << 32 if wide else 0)) * bs, s[104:120]
+        # inode 2 is the top folder; a copy of the header, such as those in the journal, has none at that distance
+        group = at(fh, off + (le(s, 20, 4) + 1) * bs, 64).ljust(64, b"\0")
+        table = le(group, 8, 4) | (le(group, 40, 4) << 32 if wide and le(s, 254, 2) >= 64 else 0)
+        self.gone = le(at(fh, off + table * bs + (le(s, 88, 2) if le(s, 76, 4) else 128), 2), 0, 2) & 0xF000 != 0x4000
+        self.written = le(s, 48, 4)
+        self.last = s[136:200].split(b"\0")[0].decode("latin-1")
+        self.used = ", ".join(x for x in ("created " + day(le(s, 264, 4)) if le(s, 264, 4) else "", "last used as " + self.last if self.last else "",
+                                          "last written " + day(self.written) if self.written else "") if x)
+
+    def xfs(self, fh, off: int, h: bytes) -> None:
+        self.size, self.ident = int.from_bytes(h[4:8], "big") * int.from_bytes(h[8:16], "big"), h[32:48]
+
+    def squashfs(self, fh, off: int, h: bytes) -> None:
+        if le(h, 28, 2) == 4 and le(h, 22, 2) <= 20 and le(h, 12, 4) == 1 << le(h, 22, 2):
+            self.size, self.written, self.used = le(h, 40, 8), le(h, 8, 4), "created " + day(le(h, 8, 4))
+
+    def erofs(self, fh, off: int, h: bytes) -> None:
+        self.size, self.ident = (le(h, 1060, 4) << h[1036] if h[1036] <= 16 else 0), h[1072:1088]
+
+    def f2fs(self, fh, off: int, h: bytes) -> None:
+        self.size, self.ident = (le(h, 1060, 8) << le(h, 1040, 4) if le(h, 1040, 4) <= 16 else 0), h[1132:1148]
+
+    def btrfs(self, fh, off: int, h: bytes) -> None:
+        s = at(fh, off + 65536, 4096)
+        self.size, self.ident = (le(s, 112, 8) if le(s, 48, 8) == 65536 else 0), s[32:48]     # its copies say where they lie
+
+    def iso9660(self, fh, off: int, h: bytes) -> None:
+        self.size = le(at(fh, off + 32768, 2048), 80, 4) * 2048
+
+    def vfat(self, fh, off: int, h: bytes) -> None:
+        if h[510:512] == b"\x55\xaa" and le(h, 11, 2) in (512, 1024, 2048, 4096):
+            self.size, self.ident = (le(h, 19, 2) or le(h, 32, 4)) * le(h, 11, 2), h[:512]
+
+    def swap(self, fh, off: int, h: bytes) -> None:
+        self.size = (le(h, 1028, 4) + 1) * 4096 if le(h, 1024, 4) == 1 else 0
+
+    def luks(self, fh, off: int, h: bytes) -> None:
+        self.size = 4096 if h[6:8] in (b"\0\1", b"\0\2") else 0        # it does not say how long it is
+
+
+def day(epoch: int) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+
+
+def next_data(fh, pos: int, end: int) -> int:
+    """The next place of an image file that was ever written; everything before it reads as zeros"""
+    try:
+        return min(os.lseek(fh.fileno(), pos, os.SEEK_DATA), end)
+    except OSError as e:
+        return end if e.errno == errno.ENXIO else pos
+
+
+def scan(image: str, regions: List[Tuple[int, int]], prog, piece: int = 32 * MiB) -> Tuple[List[Tuple[int, str]], List[Tuple[int, int, str]]]:
+    """Looks at every byte of these regions. Returns (offset, kind) of each sector that could be the start of a
+    file system, and what the regions hold: (start, end, "zeros", "random-looking data" or "other data")."""
+    reach = max(where + len(mark) for _, where, mark in MARKS)
+    found: List[Tuple[int, str]] = []
+    cells: List[Tuple[int, int, str]] = []
+
+    def cell(lo: int, hi: int, what: str) -> None:
+        if cells and cells[-1][1:] == (lo, what):
+            cells[-1] = (cells[-1][0], hi, what)
+        elif lo < hi:
+            cells.append((lo, hi, what))
+    done = 0
+    with open(image, "rb", buffering=0) as fh:
+        for lo, end in regions:
+            while lo < end:
+                skip = max(lo, (next_data(fh, lo, end) - reach) // 512 * 512) if next_data(fh, lo, end) < end else end
+                cell(lo, skip, "zeros")
+                done, lo = done + skip - lo, skip
+                prog(done)
+                n = min(piece, end - lo)
+                if not n:
+                    break
+                buf = at(fh, lo, n + reach)
+                for i in range(0, n, MiB):
+                    j = min(i + MiB, n)
+                    if buf.count(0, i, j) == min(j, len(buf)) - i:
+                        what = "zeros"
+                    elif j - i >= 4096 and all(entropy(buf[k:k + 4096]) > 7.9 for k in range(i, j - 4095, max((j - i) // 4, 1))):
+                        what = "random-looking data"
+                    else:
+                        what = "other data"
+                    cell(lo + i, lo + j, what)
+                here = []
+                for kind, where, mark in MARKS:
+                    # only the bytes in question are looked at: the first two of the mark, once per sector
+                    one, two = buf[where:where + n:512], buf[where + 1:where + 1 + n:512]
+                    i = one.find(mark[:1])
+                    while i >= 0:
+                        if two[i:i + 1] == mark[1:2] and buf.startswith(mark, i * 512 + where):
+                            here.append((lo + i * 512, kind))
+                        i = one.find(mark[:1], i + 1)
+                found += sorted(here)
+                done, lo = done + n, lo + n
+    return found, cells
+
+
+def rest(ranges: List[Tuple[int, int]], lo: int, hi: int) -> List[Tuple[int, int]]:
+    """What the ranges leave free between lo and hi"""
+    out = []
+    for a, b in merge(ranges):
+        if a > lo:
+            out.append((lo, min(a, hi)))
+        lo = max(lo, b)
+        if lo >= hi:
+            break
+    if lo < hi:
+        out.append((lo, hi))
+    return [(a, b) for a, b in out if a < b]
+
+
+def overlap(cells: List[Tuple[int, int, str]], gaps: List[Tuple[int, int]], most: int = 40) -> List[Tuple[int, int, str]]:
+    """The cells inside the gaps. If there are many, short ones are counted with the one before them."""
+    out = [(max(a, lo), min(b, hi), what) for lo, hi in gaps for a, b, what in cells if a < hi and lo < b]
+    least = MiB
+    while len(out) > most and least < 1 << 50:
+        short: List[Tuple[int, int, str]] = []
+        for lo, hi, what in out:
+            if short and short[-1][1] == lo and (what == short[-1][2] or hi - lo < least):
+                short[-1] = (short[-1][0], hi, short[-1][2])
+            else:
+                short.append((lo, hi, what))
+        out, least = short, least * 2
+    return out
+
+
+def role_of(root: str, last: str = "") -> Optional[str]:
+    """Where a file system belongs in the firewall's tree, judged by what is in it, or by the folder it was last
+    used as. Only the folder names that were published for Sophos Firewall are used; anything else gets a folder
+    of its own."""
     def has(*names: str) -> int:
         return sum(os.path.lexists(os.path.join(root, n)) for n in names)
     if has("etc/passwd") or (has("etc") and has("bin", "sbin", "usr", "lib") >= 2):
         return ""
+    if last.rstrip("/").rpartition("/")[2] in PLACES:
+        return last.rstrip("/").rpartition("/")[2]
     if has("tslog", "newdb") or has("log", "lib", "spool", "cache", "tmp", "run") >= 3:
         return "var"
     if has("nest_hotfix_status", "certificate", "certs", "sshd_config", "networkconf"):
         return "conf"
-    if has("grub", "grub2", "EFI", "extlinux", "syslinux") or any(re.match(r"(vmlinu|bzImage|kernel|initr)", n) for n in os.listdir(root)):
+    if has("EFI") and not has("grub", "grub2"):
+        return "efi"
+    if has("grub", "grub2", "extlinux", "syslinux") or any(re.match(r"(vmlinu|bzImage|kernel|initr)", n) for n in os.listdir(root)):
         return "boot"
     if has("tslog.old", "reports", "avira", "sasi", "savi", "ips", "webcat"):
         return "content"
@@ -321,17 +493,26 @@ class Case:
 
 
 def mount(src: str, kind: str, where: str, offset: int = 0, size: int = 0) -> str:
-    """Mount read-only; returns an error text or ''."""
+    """Mount read-only; returns an error text or ''. An ext header can demand that the kernel stops (panics) at the
+    first damaged block; errors=continue overrules that."""
     os.makedirs(where, exist_ok=True)
-    base = "ro,noexec,nodev,nosuid,loop" + (",offset=%d" % offset if offset else "") + (",sizelimit=%d" % size if size else "")
-    tries = {"ext": [("ext4", "noload")], "xfs": [("xfs", "norecovery,nouuid")], "btrfs": [("btrfs", "rescue=nologreplay"), ("btrfs", "nologreplay")],
+    # not with mount's own "loop" option: it refuses file systems that overlap, as a leftover of an older layout does
+    r = run(["losetup", "--find", "--show", "--read-only", "--offset", str(offset)] + (["--sizelimit", str(size)] if size else []) + ["--", src])
+    dev = r.stdout.decode().strip()
+    if r.returncode or not dev:
+        os.rmdir(where)
+        return sanitize(r.stderr.decode("utf-8", "replace").strip(), 200) or "no loop device"
+    tries = {"ext": [("ext4", "noload,errors=continue")], "xfs": [("xfs", "norecovery,nouuid")], "btrfs": [("btrfs", "rescue=nologreplay"), ("btrfs", "nologreplay")],
              "f2fs": [("f2fs", "norecovery"), ("f2fs", "")]}.get(kind, [(kind, "")])
     err = ""
     for fstype, extra in tries:
-        r = run(["mount", "-t", fstype, "-o", base + ("," + extra if extra else ""), "--", src, where])
+        r = run(["mount", "-t", fstype, "-o", "ro,noexec,nodev,nosuid" + ("," + extra if extra else ""), "--", dev, where])
         if r.returncode == 0:
-            return ""
+            break
         err = sanitize(r.stderr.decode("utf-8", "replace").strip().split("\n")[0], 200)
+    run(["losetup", "--detach", dev])       # while it is mounted, this only makes the kernel free it afterwards
+    if r.returncode == 0:
+        return ""
     os.rmdir(where)
     return err or "mount failed"
 
@@ -413,10 +594,119 @@ def nested_images(folder: str, skip: str) -> Iterator[Tuple[str, str]]:
                 continue
 
 
+def owners(dev: str, start: int, offsets: List[int]) -> Dict[int, str]:
+    """{offset: path} for the places that belong to a file of this ext file system; "" is its journal. All are
+    looked up at once, because each look-up reads all inodes and folders."""
+    m = re.search(rb"^Block size:\s+(\d+)", run(["dumpe2fs", "-h", "--", dev], timeout=600).stdout, re.M)
+    if not m or not offsets:
+        return {}
+
+    def ask(what: str, numbers: List[int], answer: str) -> List[Tuple[str, str]]:
+        got: List[Tuple[str, str]] = []
+        for i in range(0, len(numbers), 5000):
+            r = run(["debugfs", "-R", what + " " + " ".join(map(str, numbers[i:i + 5000])), dev], timeout=3600)
+            got += re.findall(answer, r.stdout.decode("utf-8", "replace"), re.M)
+        return got
+    block = {o: (o - start) // int(m.group(1)) for o in offsets}
+    inode = {int(b): int(i) for b, i in ask("icheck", sorted(set(block.values())), r"^(\d+)\t(\d+)$")}
+    names = {8: ""}
+    for i, path in ask("ncheck", sorted(set(inode.values()) - {8}), r"^(\d+)\t(/.*)$"):
+        names.setdefault(int(i), path.replace("//", "/"))
+    return {o: names[inode[b]] for o, b in block.items() if inode.get(b) in names}
+
+
+def unlisted(image: str, disk: str, size: int, parts: List[Part], folder: str, c: Case) -> List[Part]:
+    """Find and mount the file systems that the partition table does not mention, newest first. Leftovers of an
+    older layout can overlap the ones in use, so being inside of another one is no reason to skip one."""
+    known = [(p.start, p.start + p.size) for p in parts if p.mnt or p.kind == "swap"]
+    regions = rest(known, 0, size)
+    total = sum(hi - lo for lo, hi in regions)
+    if not total:
+        return []
+    say("  searching %s of %s for file systems outside the partition table" % (human_bytes(total), disk))
+    found, cells = scan(image, regions, Progress("searching " + disk, total))
+    out: List[Part] = []
+    rows: List[Tuple] = []
+    with open(image, "rb") as fh:
+        heads = [(off, kind, Header(fh, kind, off)) for off, kind in found]
+        heads = [(off, kind, h) for off, kind, h in heads if h.size]
+        inner: Dict[str, Dict[int, str]] = {}
+        for n, (off, kind, h) in enumerate(heads):
+            around = [p for p in out if p.start < off < p.start + p.size]
+            why = ""
+            for p in around:        # the start of an image file; it is opened with the other files
+                path = inner.get(p.name, {}).get(off)
+                if path and kind in ("swap", "luks"):
+                    why = "in file %s of %s" % (path, p.name)
+                try:
+                    if path and os.path.getsize(p.mnt + path) >= h.size:
+                        with open(p.mnt + path, "rb") as f:
+                            if f.read(4096) == at(fh, off, 4096):
+                                why = "file %s of %s" % (path, p.name)
+                except OSError:
+                    pass
+            if why:
+                pass
+            elif h.gone:
+                why = "only the header is here: a copy or a leftover"
+            elif any(p.kind == kind and h.ident and p.ident == h.ident for p in around):
+                why = "copy of a header"
+            elif any(off in (p.start, p.fs_start) and p.kind == kind for p in parts):
+                why = "listed partition"
+            elif any(p.start == off and p.mnt for p in out):
+                why = "another file system starts here"
+            if not why and len(out) >= MAX_UNLISTED:
+                why = "not opened: more than %d" % MAX_UNLISTED
+            if not why:
+                p = Part(disk, "%s_unlisted%d" % (disk, len(out) + 1), off, h.size)
+                p.kind, p.ident, p.used, p.written, p.last = kind, h.ident, h.used, h.written, h.last
+                p.detail = identify(fh, off, h.size)[1]
+                if kind in MOUNTABLE:
+                    where = os.path.join(folder, p.name)
+                    err = mount(image, kind, where, off, h.size)
+                    if err:
+                        why, p.role = "cannot be mounted: " + err, "unreadable"
+                        p.detail += ("; " if p.detail else "") + why
+                    else:
+                        p.mnt, p.dev = where, loop_of(where)
+                if not why or not around:       # one that fails inside another is most likely a leftover
+                    out.append(p)
+                if p.mnt and kind == "ext":
+                    try:
+                        inner[p.name] = owners(p.dev, off, [o for o, _, _ in heads[n + 1:] if off < o < off + h.size][:20000])
+                    except subprocess.SubprocessError as e:
+                        c.note("partial", "file system %s" % p.name, "its files could not be assigned to places on the disk: %s" % e)
+            rows.append((disk, off, kind, h.size, h.used, why or "opened as " + p.name))
+    # the length of an encrypted volume is not in its header: it ends where the next file system starts
+    starts = sorted([p.start for p in parts if p.mnt or p.kind == "swap"] + [p.start for p in out] + [size])
+    for p in out:
+        if p.kind == "luks":
+            p.size = next(x for x in starts if x > p.start) - p.start
+    with open(os.path.join(c.dir, "signatures.tsv"), "a", encoding="utf-8") as sig:
+        same = {p.ident for p in out if p.mnt}
+        rows = [r for r, (_, _, h) in zip(rows, heads) if not (h.gone and h.ident in same)]      # not the hundreds of copies in a journal
+        sig.writelines("\t".join(sanitize(str(x), 300) for x in r) + "\n" for r in rows[:5000])
+    gaps = rest(known + [(p.start, p.start + p.size) for p in out if p.role != "unreadable"], 0, size)
+    left = overlap(cells, gaps)
+    with open(image, "rb") as fh, open(os.path.join(c.dir, "unread_areas.tsv"), "a", encoding="utf-8") as areas:
+        for lo, hi, what in left:
+            head = at(fh, lo, min(MiB, hi - lo))
+            zeros = len(head) - len(head.lstrip(b"\0")) if what != "zeros" else 0
+            areas.write("%s\t%d\t%d\t%s\t%d\t%s\n" % (disk, lo, hi - lo, what, lo + zeros, head[zeros:zeros + 32].hex() if what != "zeros" else ""))
+    dark, other = (sum(hi - lo for lo, hi, what in left if what == w) for w in ("random-looking data", "other data"))
+    if dark + other >= 16 * MiB:
+        c.note("missing", "areas of %s outside every readable file system" % disk, "%s that look encrypted or compressed and %s of other data (disk/unread_areas.tsv)" % (
+            human_bytes(dark), human_bytes(other)))
+    return sorted(out, key=lambda p: -p.written)
+
+
 def cmd_prepare(a) -> int:
     c = Case(a.case)
     parts_dir, root = os.path.join(a.mnt, "parts"), os.path.join(a.mnt, "root")
     layout, trees, rows, boot_rows, damaged = [], [], [], [], 0
+    for name, head in (("signatures", "disk\toffset\tkind\tbytes\tpast\tresult"), ("unread_areas", "disk\tstart\tbytes\tcontent\tfirst_data_at\tfirst_bytes")):
+        with open(os.path.join(c.dir, name + ".tsv"), "w", encoding="utf-8") as out_file:
+            out_file.write(head + "\n")
     by_name = {d.get("file", ""): d for d in evidence_disks(a.evidence)} if a.evidence else {}
     for image in a.image:
         image = os.path.realpath(image)
@@ -447,8 +737,11 @@ def cmd_prepare(a) -> int:
             image = out
         size = os.path.getsize(image)
         with open(image, "rb") as fh:
-            scheme, parts = read_table(fh, disk, size)
-            say("%s: %s, partition table: %s, %d partition(s)" % (disk, human_bytes(size), scheme, len(parts)))
+            unit = sector_size(a.evidence, str(info.get("name") or ""))
+            scheme, parts = read_table(fh, disk, size, unit)
+            say("%s: %s, partition table: %s, %d partition(s)%s" % (disk, human_bytes(size), scheme, len(parts), ", %d-byte sectors" % unit if unit else ""))
+            with open(os.path.join(c.dir, disk + "_first_MiB.bin"), "wb") as first:
+                first.write(at(fh, 0, MiB))
             edges = sorted([(p.start, p.start + p.size) for p in parts])
             gap_end = edges[0][0] if edges else 0
             if scheme != "none":
@@ -462,6 +755,9 @@ def cmd_prepare(a) -> int:
                     inner, detail = identify(fh, p.start + shift, p.size - shift)
                     if inner in MOUNTABLE:
                         p.kind, p.detail, p.fs_start = inner, detail + " in a mirrored RAID", p.start + shift
+                if p.kind == "ext":
+                    h = Header(fh, "ext", p.fs_start)
+                    p.used, p.written, p.last = h.used, h.written, h.last
         for p in parts:
             if p.kind in MOUNTABLE:
                 where = os.path.join(parts_dir, p.name)
@@ -470,8 +766,10 @@ def cmd_prepare(a) -> int:
                     p.detail, p.role = (p.detail + "; " if p.detail else "") + "cannot be mounted: " + err, "unreadable"
                 else:
                     p.mnt, p.dev = where, loop_of(where)
-                    trees.append((p.name, role_of(where), where))
-        layout.append({"disk": disk, "image": image, "size": size, "scheme": scheme, "parts": [vars(p) for p in parts]})
+        parts += unlisted(image, disk, size, parts, parts_dir, c)
+        trees += [(p.name, role_of(p.mnt, p.last), p.mnt) for p in parts if p.mnt]
+        layout.append({"disk": disk, "image": image, "size": size, "scheme": scheme,
+                       "parts": [dict(vars(p), ident=p.ident[:16].hex(), listed="_unlisted" not in p.name) for p in parts]})
     # file systems inside files: firmware images and the start-up archive
     nested = 0
     for name, role, folder in list(trees):
@@ -506,11 +804,12 @@ def cmd_prepare(a) -> int:
                "raid": "RAID member that cannot be read on its own"}
     table = []
     for d in layout:
-        for p in d["parts"]:
+        for p in sorted(d["parts"], key=lambda x: x["start"]):
             p["role"] = places.get(p["name"]) or p["role"] or state.get(p["kind"], "unreadable")
-            kind = p["detail"].split(" ")[0] if p["kind"] == "ext" else p["kind"]
+            kind = p["detail"].split(" ")[0].rstrip(";") if p["kind"] == "ext" else p["kind"]
             note = explain.get(p["kind"], p["detail"] if p["kind"] != "ext" or "cannot" in p["detail"] or "RAID" in p["detail"] else
                                " ".join(x for x in (p["label"], p["detail"].partition(" ")[2]) if x))
+            note = "; ".join(x for x in (note, p["used"], "" if p["listed"] else "not in the partition table") if x)
             table.append((d["disk"], p["name"], p["start"], p["size"], kind, p["role"], sanitize(note, 200)))
     table += [(x[0], x[1], x[2], x[3], x[4], places.get(x[1], x[5]), sanitize(x[6], 300)) for x in rows]
     with open(os.path.join(c.dir, "partitions.tsv"), "w", encoding="utf-8") as fh:
@@ -536,7 +835,10 @@ def free_ranges(p: Dict[str, object]) -> Optional[Tuple[int, List[Tuple[int, int
     """(block size, byte ranges of the image that an ext file system does not use); None when it cannot be told"""
     if p["kind"] != "ext" or not p["dev"]:
         return None
-    r = run(["dumpe2fs", "--", str(p["dev"])])
+    try:
+        r = run(["dumpe2fs", "--", str(p["dev"])], timeout=600)
+    except subprocess.SubprocessError:
+        return None
     text = r.stdout.decode("utf-8", "replace")
     m = re.search(r"^Block size:\s+(\d+)", text, re.M)
     if r.returncode or not m:
@@ -565,22 +867,28 @@ def inside(ranges: List[Tuple[int, int]], x: int) -> bool:
     return i >= 0 and ranges[i][0] <= x < ranges[i][1]
 
 
-def file_at(p: Dict[str, object], off: int) -> str:
-    """Name of the file that uses this place of an ext file system."""
-    r = run(["dumpe2fs", "-h", "--", str(p["dev"])])
-    m = re.search(rb"^Block size:\s+(\d+)", r.stdout, re.M)
-    if not m:
-        return ""
-    block = (off - int(p["fs_start"])) // int(m.group(1))
-    out = run(["debugfs", "-R", "icheck %d" % block, str(p["dev"])]).stdout.decode("utf-8", "replace").split("\n")
-    m = re.match(r"^\d+\s+(\d+)$", out[1]) if len(out) > 1 else None
-    if not m:
-        return ""
-    if m.group(1) == "8":
-        return "journal"
-    out = run(["debugfs", "-R", "ncheck %s" % m.group(1), str(p["dev"])]).stdout.decode("utf-8", "replace").split("\n")
-    m = re.match(r"^\d+\s+(/.*)$", out[1]) if len(out) > 1 else None
-    return (str(p["role"]).rstrip("/") + m.group(1).replace("//", "/")) if m else ""
+def locate(parts: List[Dict[str, object]], free: Dict[str, List[Tuple[int, int]]], offsets: List[int]) -> Dict[int, str]:
+    """What these places of the disk belong to: a file, free space, or only a file system. The file systems in
+    use come first in parts; a leftover of an older layout only counts where they use nothing."""
+    best: Dict[int, Tuple[int, str]] = {}
+    for p in parts:
+        name, start = str(p["name"]), int(p["start"])
+        mine = [o for o in offsets if start <= o < start + int(p["size"])]
+        used = {o for o in mine if name in free and not inside(free[name], o)}
+        try:
+            files = owners(str(p["dev"]), int(p["fs_start"]), sorted(used)) if used else {}
+        except subprocess.SubprocessError:
+            files = {}
+        for o in mine:
+            if o in files:
+                rank, text = 0, "file " + str(p["role"]).rstrip("/") + files[o] if files[o] else "journal of " + name
+            elif name in free:
+                rank, text = (0, "in use on " + name) if o in used else (1, "free space of " + name)
+            else:
+                rank, text = 2, "%s (%s)" % (name, p["kind"])
+            if o not in best or rank < best[o][0]:
+                best[o] = (rank, text)
+    return {o: best[o][1] if o in best else "outside every known file system" for o in offsets}
 
 
 def patterns(iocs: IOCSet) -> List[str]:
@@ -734,19 +1042,20 @@ def cmd_search(a) -> int:
     rows: List[Tuple] = []
     hits_file = open(os.path.join(c.dir, "raw_hits.tsv"), "w", encoding="utf-8")
     hits_file.write("image\toffset\tvalue\tplace\ttext\n")
-    n_hits, lookups, counts = 0, 0, {"saved": 0, "same": 0, "limit": 0}
+    n_hits, counts = 0, {"saved": 0, "same": 0, "limit": 0}
     for d in layout["disks"]:
-        free, carve_from, unsure = [], [], []
+        free: Dict[str, List[Tuple[int, int]]] = {}
+        carve_from, unsure, newer, hits = [], [], [], []
         for p in d["parts"]:
             found = free_ranges(p)
             if found is not None:
-                bs, ranges = found
-                free += ranges
-                carve_from += [(lo, hi, bs) for lo, hi in ranges]
+                bs, free[p["name"]] = found
+                for lo, hi in found[1]:     # what a leftover calls free can be in use by a newer file system
+                    carve_from += [(x + (p["fs_start"] - x) % bs, y, bs) for x, y in rest(newer, lo, hi)]
             elif p["mnt"]:
                 unsure.append(p["name"])
-        free = merge(free)
-        total_free = sum(hi - lo for lo, hi in free)
+            if p["mnt"]:
+                newer.append((p["start"], p["start"] + p["size"]))
         if pats:
             say("  searching all of %s for %d indicators" % (d["disk"], len(pats)))
             prog = Progress("searching " + d["disk"], d["size"])
@@ -755,28 +1064,21 @@ def cmd_search(a) -> int:
                     n_hits += 1
                     if n_hits > 20000:
                         continue
-                    part = next((p for p in d["parts"] if p["start"] <= off < p["start"] + p["size"]), None)
-                    if part is None:
-                        place = "outside any partition"
-                    elif inside(free, off):
-                        place = "free space of %s" % part["name"]
-                    elif part["dev"] and part["kind"] == "ext":
-                        lookups += 1
-                        name = file_at(part, off) if lookups <= 40 else ""
-                        place = "file %s" % name if name else "in use on %s" % part["name"]
-                    else:
-                        place = "%s (%s)" % (part["name"], part["kind"])
                     # the text around it, up to the nearest unprintable byte on both sides
                     before = re.search(rb"[\x20-\x7e]*\Z", around[:at_])
                     after = re.match(rb"[\x20-\x7e]*", around[at_:])
-                    text = (before.group(0) if before else b"") + (after.group(0) if after else b"")
-                    hits_file.write("%s\t%d\t%s\t%s\t%s\n" % (d["disk"], off, value, sanitize(place, 300), text.decode("ascii").strip()))
+                    hits.append((off, value, ((before.group(0) if before else b"") + (after.group(0) if after else b"")).decode("ascii").strip()))
             except (OSError, subprocess.SubprocessError) as e:
                 c.note("partial", "raw disk search", "%s: %s" % (d["disk"], e))
+            places = locate(d["parts"], free, [h[0] for h in hits])
+            hits_file.writelines("%s\t%d\t%s\t%s\t%s\n" % (d["disk"], off, value, sanitize(places[off], 300), text) for off, value, text in hits)
         if not a.no_carve and carve_from:
             n = carve(d["image"], d["disk"], carve_from, carved, known, rows)
             counts = {k: counts[k] + n[k] for k in counts}
-        c.note("ok", "free space of %s" % d["disk"], "%s of free space examined" % human_bytes(total_free))
+        if free:
+            c.note("ok", "free space of %s" % d["disk"], "%s of free space examined" % human_bytes(sum(max(0, hi - lo) for lo, hi, _ in carve_from)))
+        else:
+            c.note("missing", "free space of %s" % d["disk"], "no file system was found whose free space is known, so no deleted files could be looked for")
         if unsure:
             c.note("partial", "free space of %s" % d["disk"], "deleted files are only recovered from ext file systems, not from: %s" % ", ".join(unsure))
     hits_file.close()

@@ -114,6 +114,7 @@ class Findings:
         self.coverage: List[Dict[str, str]] = []
         self.errors: List[str] = []
         self.stats: Dict[str, object] = {}
+        self.unread = False         # a disk copy of which no file could be read
 
     def add(self, rule: str, severity: str, category: str, title: str, detail: str = "",
             subject: str = "", evidence: Optional[List[Evidence]] = None,
@@ -174,6 +175,12 @@ class Findings:
 
     def verdict(self) -> str:
         c = self.counts()
+        if self.unread and not c["CRITICAL"] + c["HIGH"] + c["MEDIUM"]:
+            return ("NOT EXAMINED: no file of the firewall could be read from this copy. This says nothing about whether the "
+                    "firewall was compromised. The coverage notes and disk/partitions.tsv show what was found on the disk.")
+        if self.unread:
+            return ("FILES NOT EXAMINED, TEXT FOUND: no file of the firewall could be read from this copy, so the findings rest only on "
+                    "text found on the raw disk. Review them, and keep the firewall isolated until its files were examined.")
         if c["CRITICAL"]:
             return ("KNOWN-BAD INDICATOR MATCHED: treat the firewall as compromised until proven otherwise. Keep this "
                     "case folder, isolate the firewall, and contact Sophos Support or an incident response team.")

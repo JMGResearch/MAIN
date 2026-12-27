@@ -5,4 +5,4 @@ read from a case is treated as untrusted data from a possibly hostile firewall: 
 executed, and every size is bounded.
 """
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"

@@ -100,7 +100,11 @@ sudo bash xgs_forensic.sh --usb -c CASE1_disk             # finds the stick itse
 sudo bash xgs_forensic.sh --image sda.img -c CASE1_disk   # an image you already have
 ```
 
-The stick also carries this toolkit in its `toolkit` folder; the case is always saved on the computer, not on the stick. The script checks the copy against its hash, opens it read-only, builds the firewall's folder tree, runs the same collector on it, searches every sector for indicators, recovers deleted programs and scripts from free space, and scans everything with YARA and ClamAV.
+File systems that the partition table does not mention are searched for and opened too (`disk/partitions.tsv`). What could not be read is listed in `disk/unread_areas.tsv`.
+
+Every Sophos Firewall holds block lists and checks with the addresses and names of past attacks. A known-bad value on the raw disk is therefore rated by the text around it: CRITICAL if a command or link uses it, INFO if it stands in such a list.
+
+The stick also carries this toolkit in its `toolkit` folder, in the version it was built with; the case is always saved on the computer, not on the stick. The script checks the copy against its hash, opens it read-only, builds the firewall's folder tree, runs the same collector on it, searches every sector for indicators, recovers deleted programs and scripts from free space, and scans everything with YARA and ClamAV.
 
 Limits of recovery: only from ext file systems, only files that were stored in one piece, programs up to 64 MiB, scripts up to 1 MiB. LVM and LUKS are reported but not opened. A start-up archive built into a kernel file is not opened.
 
@@ -132,7 +136,8 @@ CASE1/
   collected/    one text file per area (processes, network, files, logs ...)
   pulled/       copies of suspicious files, with index.tsv
   carved/       recovered deleted files, with index.tsv
-  disk/         partitions.tsv  raw_hits.tsv  evidence.txt  verify.txt  (or the live disk copy)
+  disk/         partitions.tsv  raw_hits.tsv  unread_areas.tsv  signatures.tsv  evidence.txt  verify.txt
+                (or the live disk copy)
   firmware/     UEFI variables, tables and firmware from the stick
   scans/  logs/  raw/  iocs/
 CASE1.manifest.sha256      digest of SHA256SUMS: keep a copy somewhere else

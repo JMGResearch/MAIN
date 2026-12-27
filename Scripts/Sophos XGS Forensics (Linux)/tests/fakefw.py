@@ -8,6 +8,7 @@ import gzip
 import hashlib
 import os
 import random
+import re
 import shutil
 import stat
 import struct
@@ -330,6 +331,71 @@ def disk(tree, image, work, layout="plain", deleted=None, scheme="gpt", sector=5
             fh.seek(off)
             fh.write(blob)
     return [x[2] for x in lines if x[2]]
+
+
+def hidden_disk(tree, image, work):
+    """A disk with 4096-byte sectors and a partition table that lists only the boot and the EFI partition.
+    /conf looks encrypted. The rest of an older, larger /var lies in the free space
+    of the file systems in use. The only indicators are in a check and a block list, as a vendor ships them."""
+    os.makedirs(work)
+
+    def folder(name, parts=(), files=()):
+        dst = os.path.join(work, name)
+        os.makedirs(dst)
+        for n in parts:
+            subprocess.run(["cp", "-a", os.path.join(tree, n), dst + "/"], check=True)
+        for path, data in files:
+            os.makedirs(os.path.dirname(os.path.join(dst, path)), exist_ok=True)
+            with open(os.path.join(dst, path), "wb") as fh:
+                fh.write(data)
+        return dst
+
+    def ext(name, src, mib, last="", created=OLD, written=NEW):
+        img = os.path.join(work, name + ".img")
+        with open(img, "wb") as fh:
+            fh.truncate(mib << 20)
+        sh("mke2fs", "-q", "-F", "-t", "ext4", "-b", 4096, "-O", "^metadata_csum", "-d", src, img)
+        with open(img, "r+b") as fh:
+            for off, data in ((48, struct.pack("<I", written)), (264, struct.pack("<I", created)), (136, last.encode().ljust(64, b"\0"))):
+                fh.seek(1024 + off)
+                fh.write(data)
+        with open(img, "rb") as fh:
+            return fh.read()
+
+    def free(name):
+        text = sh("dumpe2fs", os.path.join(work, name + ".img")).decode()
+        return [(int(a) << 12, int(b or a) + 1 << 12) for line in re.findall(r"^  Free blocks: (.+)$", text, re.M) for a, b in re.findall(r"(\d+)(?:-(\d+))?", line)]
+    check = (b"#!/bin/sh\n# made-up stand-in for a vendor's check: it looks for traces and changes nothing\n"
+             b'links=$(netstat -na | grep -c "43.229.55.44:\\|180.149.38.136:")\nnames="/tmp/x.sh /tmp/.a.PGSQL /tmp/.pg.sh /tmp/2own /tmp/Info.xg /var/newdb/global/.post_MI"\n')
+    feed = b"".join(v + b",,C2/Generic-A,1587595688\n" for v in (BAD_DOMAIN.encode(), b"43.229.55.44"))
+    base = b"\1\0".join((b"a.example", BAD_DOMAIN.encode(), b"43.229.55.44", b"z.example")) + bytes(100)
+    image_file = ext("inner", folder("p_inner", files=[("inside.txt", b"in an image file\n")]), 2)
+    top = [n for n in os.listdir(tree) if n not in ("proc", "sys", "dev", "run", "conf", "var", "boot", "tmp")]
+    shutil.copytree(os.path.join(tree, "var"), os.path.join(work, "v"), symlinks=True)
+    new = [("conf", random.Random(9).getrandbits(20 << 23).to_bytes(20 << 20, "little")),
+           ("root", ext("root", folder("p_root", top), 32)),
+           ("content", ext("content", folder("p_content", files=[("hotfix/check.sh", check), ("feeds/atp.csv", feed), ("image.img", image_file)]), 24, "/content")),
+           ("boot", ext("boot", folder("p_boot", ["boot/grub", "boot/kernel"]), 16, "/boot")),
+           ("efi", bytes(8 << 20)),
+           ("var", ext("var", folder("p_var", ["var/" + n for n in os.listdir(os.path.join(tree, "var"))], [("db/atp.db", base)]), 32, "/var"))]
+    start, at = 204 * 4096, {}
+    for name, blob in new:
+        at[name] = (start, len(blob))
+        start += len(blob)
+    with open(image, "wb") as fh:
+        fh.truncate(start)
+    partition(image, "label: dos\n" + "".join("start=%d, size=%d, type=83\n" % (at[n][0] // 4096, at[n][1] // 4096) for n in ("boot", "efi")), 4096)
+    old = ext("old", folder("p_old", files=[("log/old_only.log", b"made up: from before the last installation\n"), ("lib/x", b"x"), ("tmp/x", b"x")]), 64, "/var", 1700000000, 1710000000)
+    room = max(free("content"), key=lambda r: r[1] - r[0])
+    with open(image, "r+b") as fh:
+        fh.seek(at["content"][0] + room[0])
+        fh.write(old[:start - at["content"][0] - room[0]])
+        for name, blob in new:      # free blocks are not written, so what was there before stays
+            pos = 0
+            for lo, hi in (free(name) if name in ("root", "content", "boot", "var") else []) + [(len(blob), len(blob))]:
+                fh.seek(at[name][0] + pos)
+                fh.write(blob[pos:lo])
+                pos = hi
 
 
 def loop(case, image, *options):

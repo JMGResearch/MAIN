@@ -22,6 +22,25 @@ def base(path: str) -> str:
     return path.rsplit("/", 1)[-1]
 
 
+# a command that would use a value, at the place in a line where a command can stand
+COMMAND = re.compile(r"(?:^|[;&|(`{]|\b(?:then|do|else|sudo|nohup|exec|eval)\s)\s*(?:/\S*/)?(?:wget|curl|fetch|t?ftp|scp|ncat|nc|telnet|chmod|chown|nohup|"
+                     r"insmod|modprobe|mkfifo|crontab|openssl|cp|mv|rm|ln|sh|ash|bash|python\d?|perl|php)\s")
+
+
+def raw_context(text: str, value: str, names: Set[str]) -> str:
+    """What the text around a value on the raw disk does with it: "used" (a link, a command, a redirection),
+    "listed" (a search for it, a block list, a list of several names of attack tools) or "alone"."""
+    low, v = text.lower(), re.escape(value.lower())
+    if re.search(r"://[^\s\"']*" + v + r"|(?:>|/dev/tcp/|ld_preload=)\s*[\"']?" + v, low) or COMMAND.search(low):
+        return "used"
+    if re.search(r"\b[a-z]?grep\b[^;]*" + v, low) or re.match(r"(?:add|del) \S+ " + v + r"\b", low):
+        return "listed"
+    if re.match(v + r",[^,]*,[a-z0-9]+/[a-z0-9.~_-]+,\d{9,10}$", low):     # value, nothing, threat name, date
+        return "listed"
+    words = {w.strip("\"'") for w in low.split()}
+    return "listed" if len({n for n in names if any(w == n or w.endswith("/" + n) for w in words)}) >= 3 else "alone"
+
+
 def is_temp(path: str) -> bool:
     return kb.in_dirs(path, kb.TEMP_DIRS)
 
@@ -127,6 +146,8 @@ class Analyzer:
                           ("bios_version", "bios_version"), ("bios_date", "bios_date"), ("board_name", "board")):
             if dmi.get(key):
                 d[name] = sanitize(dmi[key], 80)
+        if re.match(r"^XGS?$", d.get("model", "")) and re.match(r"^\d{2,4}w?(r\d+)?$", dmi.get("product_version", "")):
+            d["model"] += " " + dmi["product_version"]      # some models: name "XGS", version "NNNr1"
         for key in ("machine", "serial"):       # written by the USB stick
             if ctx.case_info.get(key) and not d.get({"machine": "model"}.get(key, key)):
                 d[{"machine": "model"}.get(key, key)] = sanitize(ctx.case_info[key], 80)
@@ -856,19 +877,12 @@ class Analyzer:
                 f.note("partition %s" % c[1], "missing", "%s: its files could not be read" % (c[6] or c[4]))
         if rows:
             ctx.inventory["partitions"] = rows
-        hits: Dict[str, List[Evidence]] = defaultdict(list)
-        for n, line in enumerate(read_text(ctx.p("disk/raw_hits.tsv"), 64 * MiB).split("\n"), 1):
-            c = line.split("\t")
-            if n == 1 or len(c) < 5:
-                continue
-            hits[c[2]].append(Evidence("disk/raw_hits.tsv", n, "%s offset %s, %s: %s" % (c[0], c[1], c[3], c[4])))
-        for value, evs in sorted(hits.items()):
-            refs = self.refs_of(value)
-            places = sorted({e.text.split(", ", 1)[1].split(":")[0] for e in evs})
-            f.add("RAW-IOC", ctx.ioc_severity(refs), C_IOC, "Known-bad value found on the raw disk: %s" % value,
-                  "%d place(s): %s. Free space holds remains of deleted files. Sophos's own detection lists can also contain such values, "
-                  "so look at the surrounding text. Source: %s" % (len(evs), ", ".join(places[:4]), "; ".join(refs)), subject=value, evidence=evs,
-                  attack=["T1070.004"])
+        elsewhere = [line.split("\t") for line in read_text(ctx.p("disk/unread_areas.tsv"), 4 * MiB).split("\n")[1:] if line]
+        if elsewhere:
+            ctx.inventory["areas outside all file systems"] = ["%s offset %s: %.1f MiB, %s" % (c[0], c[1], int(c[2]) / MiB, c[3]) for c in elsewhere if len(c) >= 4]
+        if ctx.mode == "disk" and not ctx.sec("files/list", 4096).strip():
+            f.unread = True
+        self.raw_hits()
         rec = [line.split("\t") for line in read_text(ctx.p("carved/index.tsv"), 64 * MiB).split("\n")[1:] if line]
         if rec:
             kinds = Counter(c[3] for c in rec if len(c) >= 6)
@@ -886,6 +900,34 @@ class Analyzer:
         layout = [line for line in read_text(ctx.p("disk/boot_areas.tsv"), 1 * MiB).split("\n")[1:] if line]
         if layout:
             ctx.state["boot areas"] = {" ".join(x.split("\t")[:2]): x.split("\t")[-1] for x in layout}
+
+    def raw_hits(self) -> None:
+        """Known-bad values anywhere on the disk. Text alone proves little: every Sophos Firewall holds block lists
+        and checks for past attacks, with the same values in them. So the text around each one decides."""
+        ctx, f = self.ctx, self.f
+        names = {v.lower() for kind in ("file_name", "file_path") for v in ctx.iocs.values[kind]}
+        hits: Dict[str, Dict[str, List[Evidence]]] = defaultdict(lambda: defaultdict(list))
+        for n, line in enumerate(read_text(ctx.p("disk/raw_hits.tsv"), 64 * MiB).split("\n"), 1):
+            c = line.split("\t")
+            if n > 1 and len(c) >= 5:
+                hits[c[2]][raw_context(c[4], c[2], names)].append(Evidence("disk/raw_hits.tsv", n, "%s offset %s, %s: %s" % (c[0], c[1], c[3], c[4])))
+        for value, by in sorted(hits.items()):
+            refs = self.refs_of(value)
+            evs = by["used"] + by["listed"] + by["alone"]
+            places = list(dict.fromkeys(e.text.split(", ", 1)[1].split(": ")[0] for e in evs))
+            level = ctx.ioc_severity(refs)
+            if by["used"]:
+                title, why = "Known-bad value in use on the raw disk", "In %d of them a command or a link uses it. Free space holds remains of deleted files" % len(by["used"])
+            elif by["listed"]:
+                level, title = "INFO", "Known-bad value in a block list or check"
+                why = "%d of them are lists or searches meant to find or block it, as Sophos's own updates bring them%s. Nothing here uses it" % (
+                    len(by["listed"]), "; %d hold only the value, as the database of such a list does" % len(by["alone"]) if by["alone"] else "")
+            else:
+                level, title = {"CRITICAL": "HIGH"}.get(level, "MEDIUM"), "Known-bad value found on the raw disk"
+                why = "Only the value is there, without a command that uses it: the database of a block list looks like this, and so does a program that contains it. Look at the file"
+            f.add("RAW-IOC", level, C_IOC, "%s: %s" % (title, value), "%d place(s): %s%s. %s. Source: %s" % (
+                len(evs), ", ".join(places[:4]), " and %d more" % (len(places) - 4) if len(places) > 4 else "", why, "; ".join(refs)),
+                subject=value, evidence=evs, attack=["T1070.004"] if by["used"] else [])
 
     def refs_of(self, value: str) -> List[str]:
         v = value.lower()

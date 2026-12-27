@@ -34,7 +34,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.2
+XC_VER=1.1.3
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -242,7 +242,7 @@ xc_usb() {
 }
 xc_bootcfg() {
   for xc_f in "$XC_ROOT"/boot/grub/*.cfg "$XC_ROOT"/boot/grub/*.conf "$XC_ROOT"/boot/grub/*.lst "$XC_ROOT"/boot/grub2/*.cfg \
-    "$XC_ROOT"/boot/*.cfg "$XC_ROOT"/boot/*.conf; do xc_show "$xc_f"; done
+    "$XC_ROOT"/boot/*.cfg "$XC_ROOT"/boot/*.conf "$XC_ROOT"/efi/EFI/*/*.cfg "$XC_ROOT"/boot/EFI/*/*.cfg "$XC_ROOT"/boot/efi/EFI/*/*.cfg; do xc_show "$xc_f"; done
 }
 xc_bootdisks() {
   for xc_d in /sys/block/*; do
@@ -549,7 +549,10 @@ xc_logdir() {
     if [ -d "$xc_i" ] && xc_own "$xc_i"; then printf '%s' "$xc_i"; return 0; fi
   done
 }
-xc_loglist() { xc_i=$(xc_logdir); printf '# %s\n' "${xc_i#"$XC_ROOT"}"; ls -lan "$xc_i/"; }
+xc_loglist() {
+  xc_i=$(xc_logdir); [ -n "$xc_i" ] || return 0     # without this check, "/" of the examining machine would be listed
+  printf '# %s\n' "${xc_i#"$XC_ROOT"}"; ls -lan "$xc_i/"
+}
 xc_logs() {
   xc_ld=$(xc_logdir); [ -n "$xc_ld" ] || return 0
   for xc_l in "$xc_ld"/*.log; do
