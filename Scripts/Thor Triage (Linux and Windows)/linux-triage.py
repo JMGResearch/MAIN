@@ -27,10 +27,12 @@ line, and are compared with everything that was collected:
 
     sudo python3 -I linux-triage.py --iocs indicators.txt
 
-VirusTotal lookups need a key and only ever send SHA256 hashes, never files:
+VirusTotal lookups need a key and only ever send SHA256 hashes, never files. Save
+the key once, where only root can read it. Start this, paste the key, press Enter:
 
-    read -rs VT_API_KEY && export VT_API_KEY
-    sudo --preserve-env=VT_API_KEY python3 -I linux-triage.py
+    read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
+
+The environment variable VT_API_KEY works too, and comes first.
 
 Every check is reported as OK, PARTIAL, FAILED or SKIPPED. The report never says
 "clean". Nothing on the machine is changed except the output folder. That folder
@@ -80,7 +82,8 @@ try:
 except ImportError:
     sqlite3 = None
 
-VERSION = "2.1.1"
+VERSION = "2.2.0"
+KEY_FILE = "/etc/thor-triage.key"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/")
 TEMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/")
@@ -218,6 +221,7 @@ class State(object):
         self.mounts = []          # (folder, file system type)
         self.bpf_pids = set()     # processes that hold eBPF programs
         self.iocs = None
+        self.vt_key = ""
         self.peek_seconds = 60.0  # how long scripts in temporary folders may be read
         self.not_peeked = 0
         self.ioc_lines_skipped = 0
@@ -2214,11 +2218,19 @@ OWN_FILES = {
     "b429130dc9cba12ed77fc98bf4da9e16203e02c6ee7902a4119c48dc2ed9d783",  # 2.1 tests/own_hashes.py
     "92c30799853e63a3efa2ca4498c6ca9fd28920231633f5086692a5ae21eb7b8b",  # 2.1 tests/test_linux_triage.py
     "3121a1f43e3fdd29ff2ccf13824e93fbc074f39df4acfb41c2f62791030cd984",  # 2.1 tests/test_windows_disk.py
+    "12d952f1bb5fae662a2f65634c920c14b0d82446bf67e3e86ed0e599bb2c55aa",  # 2.1.1 linux-triage.py
+    "3c3d57b068f889b347db952b53f5e4a6f8bbe1327b45146795396817e776b771",  # 2.1.1 scan-disk.sh
+    "5285ba4c101ea91ef2d7bbad7d75806b8d6e30213239c1175ec28d73e17a0200",  # 2.1.1 windows-disk.py
+    "650b231a99cb209268823253f87fad8ea67be67359bcd86d6382bd74f4b48325",  # 2.1.1 tests/fake_windows.py
+    "b429130dc9cba12ed77fc98bf4da9e16203e02c6ee7902a4119c48dc2ed9d783",  # 2.1.1 tests/own_hashes.py
+    "8587a37cb9bee327fbf2664117b2d00ead9f66dd34d32147ac44d71d3df1f4f8",  # 2.1.1 tests/test_linux_triage.py
+    "56c18b56fa57b28f1ead3000e1ec147db4439608cc0ebc736b5bb1483a6be96f",  # 2.1.1 tests/test_windows_disk.py
     "3c3d57b068f889b347db952b53f5e4a6f8bbe1327b45146795396817e776b771",  # scan-disk.sh
+    "ebe210a7e8c4e0b6259c1896758682a263cc5da8325a818e8df3756ba820ea3b",  # thor-triage.sh
     "6609839ee6372221cc9ed80fddf5883e4e10265877569fe74591e208a3a57857",  # windows-disk.py
     "650b231a99cb209268823253f87fad8ea67be67359bcd86d6382bd74f4b48325",  # tests/fake_windows.py
-    "b429130dc9cba12ed77fc98bf4da9e16203e02c6ee7902a4119c48dc2ed9d783",  # tests/own_hashes.py
-    "8587a37cb9bee327fbf2664117b2d00ead9f66dd34d32147ac44d71d3df1f4f8",  # tests/test_linux_triage.py
+    "43277facb0fa26b5eb69cc4afe16b4868977c9b5be52a672e29cceed0a80cae3",  # tests/own_hashes.py
+    "e29295918002a6d16d2e9314c1c435a43cef295a77ca4bc8d2baaa7d450b02af",  # tests/test_linux_triage.py
     "56c18b56fa57b28f1ead3000e1ec147db4439608cc0ebc736b5bb1483a6be96f",  # tests/test_windows_disk.py
 }
 
@@ -2620,12 +2632,20 @@ def apply_vt(rows, result):
             r["reasons"].append("VirusTotal: %d engines say malicious" % result["malicious"])
 
 
+def saved_key():
+    try:
+        with open(KEY_FILE) as f:
+            return f.read(500).strip()
+    except (OSError, ValueError):
+        return ""
+
+
 def virustotal():
-    key = os.environ.get("VT_API_KEY")
+    key = S.vt_key
     if ARGS.max_vt == 0:
         raise NotNeeded("turned off")
     if not key:
-        raise Skip("VT_API_KEY is not set, see the top of the script")
+        raise Skip("needs a key, see the top of the script")
     groups = {}
     for r in S.evidence.get("File ranking", []):
         if r["sha256"] and (r["score"] >= 30 or set(r["origins"]) - {"found"}):
@@ -3200,6 +3220,7 @@ def main():
     ARGS.thor_dir = os.path.abspath(ARGS.thor_dir)
     signal.signal(signal.SIGALRM, ring_bell)
     OWN_FILES.add(plain_hash(os.path.realpath(__file__)))
+    S.vt_key = os.environ.get("VT_API_KEY") or saved_key()  # Now, because later / can be the disk that is checked.
     problem = prepare_disk() if ARGS.disk else None
     if problem:
         print(problem, file=sys.stderr)

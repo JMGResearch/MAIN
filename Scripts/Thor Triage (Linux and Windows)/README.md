@@ -6,6 +6,7 @@ Scripts that look for signs of a break-in on Windows and Linux PCs. They need no
 
 | Script | Use |
 |---|---|
+| `thor-triage.sh` | The one command for a running Linux PC: runs everything, then opens the report |
 | `linux-triage.py` | Check a running Linux PC, or the disk of a switched-off Linux or Windows PC. Python 3.6 or later |
 | `windows-disk.py` | The part for Windows disks. Keep it next to `linux-triage.py`, which starts it by itself |
 | `Invoke-ThorTriage.ps1` | Check a running Windows PC. PowerShell 5.1 or later |
@@ -15,7 +16,23 @@ Scripts that look for signs of a break-in on Windows and Linux PCs. They need no
 
 ## Start
 
-Linux:
+Linux. Install it once, in a folder that only administrators can change:
+
+```
+sudo git clone https://github.com/JMGResearch/MAIN /opt/MAIN
+sudo ln -s "/opt/MAIN/Scripts/Thor Triage (Linux and Windows)" /opt/thor-triage
+sudo ln -s /opt/thor-triage/thor-triage.sh /usr/local/bin/thor-triage
+```
+
+From then on, one command checks the PC and opens the report. It asks for your password by itself:
+
+```
+thor-triage
+```
+
+If THOR Lite is installed too, it runs as well, which can take hours. `thor-triage quick` leaves it out. To update, run `sudo git -C /opt/MAIN pull`.
+
+Without installing anything, for example from a USB stick, `linux-triage.py` is enough:
 
 ```
 sudo python3 -I linux-triage.py
@@ -38,7 +55,7 @@ A run takes from less than a minute to about 30 minutes, mostly depending on the
 When you have read a report and everything in it is yours, accept it. Later runs then only count what is new or has become worse:
 
 ```
-sudo python3 -I linux-triage.py --accept
+thor-triage --accept
 powershell -ExecutionPolicy Bypass -File .\Invoke-ThorTriage.ps1 -AcceptLastRun
 ```
 
@@ -91,8 +108,14 @@ Command lines from all of these are tested for common attack patterns, also insi
 
 ## Optional extras
 
-- **VirusTotal**: set `VT_API_KEY` to look up the most suspicious files. Only SHA256 hashes are sent, never files.
-- **THOR Lite**: not included. Get it and a licence from Nextron Systems and unpack it into `thor-linux` next to the scripts. It is only needed for `linux-triage.py --thor` and `scan-disk.sh`.
+- **VirusTotal**: looks up the most suspicious files. Only SHA256 hashes are sent, never files. On Linux, save your key once where only root can read it: start this, paste the key and press Enter. It does not show on the screen.
+
+  ```
+  read -rs K; echo "$K" | sudo install -m 600 /dev/stdin /etc/thor-triage.key; unset K
+  ```
+
+  On Windows, set the environment variable `VT_API_KEY`.
+- **THOR Lite**: not included. Get it and a licence from Nextron Systems and unpack it into `thor-linux` next to the scripts. It is only needed for `thor-triage`, `linux-triage.py --thor` and `scan-disk.sh`.
 - **Autoruns**: put Sysinternals `autorunsc64.exe` in a `tools` folder next to the Windows script to add its list of autostart entries.
 
 ## Good to know

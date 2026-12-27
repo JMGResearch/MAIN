@@ -18,7 +18,7 @@ TESTS = ("tests/fake_windows.py", "tests/own_hashes.py", "tests/test_linux_triag
 # Each script and the files that it knows. The order matters, because the hashes are part of the files.
 KNOWN = (("Invoke-ThorTriage.ps1", ("tests/Test-WindowsTriage.ps1",)),
          ("windows-disk.py", ("Invoke-ThorTriage.ps1", "tests/Test-WindowsTriage.ps1")),
-         ("linux-triage.py", ("scan-disk.sh", "windows-disk.py") + TESTS))
+         ("linux-triage.py", ("scan-disk.sh", "thor-triage.sh", "windows-disk.py") + TESTS))
 LINE = re.compile(r"(?m)^ +(['\"])([0-9a-f]{64})\1,?  # (.+)\n")
 
 
