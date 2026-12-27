@@ -7,6 +7,7 @@ Security scripts by JMGResearch. Each one has its own repository, with its own i
 | [thor-triage](https://github.com/JMGResearch/thor-triage) | Looks for signs of a break-in on Windows and Linux PCs | Linux, Windows |
 | [mobile-forensics](https://github.com/JMGResearch/mobile-forensics) | Collects evidence from Android phones and iPhones and ranks what looks like spyware or a backdoor | Linux |
 | [sophos-xgs-forensics](https://github.com/JMGResearch/sophos-xgs-forensics) | Collects evidence from Sophos XGS firewalls and ranks what looks like a backdoor or a rootkit | Linux |
+| [wipedeploy](https://github.com/JMGResearch/wipedeploy) | Looks at, images, scans and wipes drives (NIST 800-88, with a certificate), then installs Windows | Any 64-bit PC, from a USB stick made on Linux |
 
 ## Disclaimer
 
