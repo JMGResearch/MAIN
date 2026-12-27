@@ -1,0 +1,27 @@
+# Keys and licences
+*.lic
+*.pem
+*.key
+.env
+.env.*
+
+# THOR binaries and signatures
+thor-linux/
+thor-lite*/
+
+# Scan output: contains host details
+run-*/
+triage/
+triage-linux/
+results/
+vt-cache.json
+reports/
+baseline*.json
+reviewed*.json
+*.log
+*.html
+*.csv
+
+# Leftovers
+*.bak
+__pycache__/

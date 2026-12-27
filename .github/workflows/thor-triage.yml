@@ -1,0 +1,60 @@
+# Tests for Scripts/Thor Triage (Linux and Windows). The Linux jobs check made-up Linux and Windows disks.
+# The Windows jobs plant harmless look-alikes of malware on a machine that is thrown away afterwards, and
+# check that each one is found. Nothing that is planted ever runs.
+# Runs on pull requests that touch that folder, or by hand (Actions > thor-triage > Run workflow).
+name: thor-triage
+
+on:
+  pull_request:
+    paths:
+      - "Scripts/Thor Triage (Linux and Windows)/**"
+      - ".github/workflows/thor-triage.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GIT_DEFAULT_HASH: sha256   # this repository has SHA-256 commit IDs; checkout would set up a SHA-1 copy
+
+defaults:
+  run:
+    working-directory: "Scripts/Thor Triage (Linux and Windows)"
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux tests
+        run: sudo python3 tests/test_linux_triage.py
+      - name: Windows disk tests
+        run: sudo python3 tests/test_windows_disk.py
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+        shell: [powershell, pwsh]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests in Windows PowerShell 5.1
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-WindowsTriage.ps1 -Plant
+          exit $LASTEXITCODE
+      - name: Tests in PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-WindowsTriage.ps1 -Plant
+          exit $LASTEXITCODE
