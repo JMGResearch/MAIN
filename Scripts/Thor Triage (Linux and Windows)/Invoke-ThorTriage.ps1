@@ -74,7 +74,7 @@ Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
 $PSNativeCommandUseErrorActionPreference = $false
 
-$script:ToolVersion = '2.1'
+$script:ToolVersion = '2.1.1'
 $script:ScriptDir = $PSScriptRoot
 $script:Coverage = New-Object System.Collections.ArrayList
 $script:Findings = New-Object System.Collections.ArrayList
@@ -114,7 +114,9 @@ $script:OwnTexts = @(
     '4fa6e77939bb4c8d0f19be312572693359cea1a7d8eeebc0e4c26d68772d4d6d'  # 1.1 Invoke-ThorTriage.ps1
     '75bc2cfc65e7eacea6445541f4d2eb8e0643bb044acbeb6cc8ec373df912c0e1'  # 2.0 Invoke-ThorTriage.ps1
     '90ebc8fb55a00d83fad2e61f3cf3b0058e226e06ca79630c745832a72ef5fdcd'  # 2.0 tests/Test-WindowsTriage.ps1
-    '3bd9f9c1fff2292bae8432870e69dc4dde2820e24e7b583b6c348f7f4a670895'  # tests/Test-WindowsTriage.ps1
+    'fa601e624972153d8567be97d566f916199b9db68a6824773f4830d99133ec84'  # 2.1 Invoke-ThorTriage.ps1
+    '3bd9f9c1fff2292bae8432870e69dc4dde2820e24e7b583b6c348f7f4a670895'  # 2.1 tests/Test-WindowsTriage.ps1
+    '95a449f45813d08dfe88df91178e4671fb0aaa7f81666dc263d9556e8488c048'  # tests/Test-WindowsTriage.ps1
 )
 # Libraries that many normal programs bring along under a name that Windows uses too.
 $script:SharedLibraries = @('vulkan-1.dll', 'opengl32.dll', 'd3dcompiler_47.dll', 'concrt140.dll', 'msvcp140.dll', 'vcruntime140.dll',
@@ -2102,8 +2104,8 @@ function Test-ProgramHeader {
 }
 
 function Find-ProgramFiles {
-    # Walks the folders malware can write to without admin rights.
-    param([string[]]$Roots, [string[]]$Skip, [int]$Minutes)
+    # Walks the folders malware can write to without admin rights. $Flat is a folder whose own files count, but not its folders.
+    param([string[]]$Roots, [string]$Flat, [string[]]$Skip, [int]$Minutes)
     $want = @{}; $skipped = @{}; $closed = @()
     foreach ($e in ($script:PeExtensions + $script:ScriptExtensions)) { $want[$e] = $true }
     foreach ($s in $Skip) { if ($s) { $skipped[$s.TrimEnd('\')] = $true } }
@@ -2114,6 +2116,7 @@ function Find-ProgramFiles {
     $dirs = 0; $online = 0; $peeked = 0
     $stack = New-Object System.Collections.Stack
     foreach ($r in $Roots) { if ($r -and [System.IO.Directory]::Exists($r)) { $stack.Push($r) } }
+    if ($Flat) { $stack.Push($Flat) }
     while ($stack.Count -gt 0) {
         if ($sw.Elapsed.TotalMinutes -ge $Minutes) {
             Add-Partial "stopped after $Minutes minutes with folders left; raise -MaxWalkMinutes"
@@ -2132,9 +2135,12 @@ function Find-ProgramFiles {
                 if ($marks -band 0x441000) { if ($program) { $online++ }; continue }
                 # Store apps leave empty placeholders behind that point at the real program.
                 if ($f.Length -eq 0 -or ($marks -band 0x400 -and $f.Length -lt 64)) { continue }
+                # Windows keeps copies of the memory there, huge and closed to everyone.
+                if ($f.Name -match '^(pagefile|hiberfil|swapfile)\.sys$' -and -not (Test-ProgramHeader $f.FullName)) { continue }
                 if ($program) { $f.FullName }
                 elseif ($peeked -lt 30000) { $peeked++; if (Test-ProgramHeader $f.FullName) { $f.FullName } }
             }
+            if ($dir -eq $Flat) { continue }
             foreach ($d in $info.GetDirectories()) {
                 # Skip links and junctions, which would loop or double count.
                 if (-not ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and -not $skipped.ContainsKey($d.FullName)) { $stack.Push($d.FullName) }
@@ -2150,6 +2156,31 @@ function Find-ProgramFiles {
         Add-Partial "$($closed.Count) of $dirs folders could not be read, e.g. $(@($closed | Select-Object -First 3) -join ', ')"
         Write-Log "folders that could not be read:`n    $(@($closed | Select-Object -First 100) -join "`n    ")" 'WARN'
     }
+}
+
+function Find-ListedName {
+    # Files anywhere below a folder whose name is on your list. Nothing but the names is read.
+    param([string]$Root, [string[]]$Skip, [int]$Minutes)
+    $names = $script:Indicators.name; $link = [System.IO.FileAttributes]::ReparsePoint; $skipped = @{}; $closed = @()
+    foreach ($s in $Skip) { if ($s) { $skipped[$s.TrimEnd('\')] = $true } }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $stack = New-Object System.Collections.Stack
+    if ($script:WinDir -like "$Root*") { $stack.Push($script:WinDir); $skipped[$script:WinDir] = $true }   # The Windows folder comes last.
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        if ($sw.Elapsed.TotalMinutes -ge $Minutes) {
+            Add-Partial "stopped after $Minutes minutes with folders left; raise -MaxWalkMinutes"
+            break
+        }
+        $dir = $stack.Pop()
+        try {
+            foreach ($e in (New-Object System.IO.DirectoryInfo($dir)).GetFileSystemInfos()) {
+                if ($e -is [System.IO.FileInfo]) { if ($names.ContainsKey($e.Name)) { $e.FullName } }
+                elseif (-not ($e.Attributes -band $link) -and -not $skipped.ContainsKey($e.FullName)) { $stack.Push($e.FullName) }
+            }
+        } catch { if ($dir -notmatch $script:ClosedFolders) { $closed += $dir } }
+    }
+    if ($closed.Count) { Add-Partial "$($closed.Count) folders could not be read, e.g. $(@($closed | Select-Object -First 3) -join ', ')" }
 }
 
 function Get-ForeignSystemFiles {
@@ -2443,6 +2474,7 @@ function Import-Indicators {
             if (-not $found) { $set.Skipped++ }
         }
     }
+    $set.Phrases = @($set.name.Keys | Where-Object { $_ -match '[\s"''=|&()<>]' })   # Not one word in a command.
     return $set
 }
 
@@ -2483,6 +2515,7 @@ function Find-Indicator {
     }
     if ($set.hash.Count) { foreach ($m in [regex]::Matches($t, '\b(?:[0-9a-f]{64}|[0-9a-f]{40}|[0-9a-f]{32})\b')) { if ($set.hash[$m.Value]) { $hits[$m.Value] = $set.hash[$m.Value] } } }
     if ($set.name.Count) { foreach ($m in [regex]::Matches($t, '[^\s\\/"''=;|&()<>]+')) { if ($set.name[$m.Value]) { $hits[$m.Value] = $set.name[$m.Value] } } }
+    foreach ($n in $set.Phrases) { if ($t.Contains($n) -and $t -match ('(^|[\\/\s"''=])' + [regex]::Escape($n) + '(?![\w.\-])')) { $hits[$n] = $set.name[$n] } }
     foreach ($u in $set.url.Keys) { if ($t.Contains($u)) { $hits[$u] = $set.url[$u] } }
     return @($hits.Keys | Sort-Object | ForEach-Object { "$_ ($($hits[$_]))" })
 }
@@ -2493,7 +2526,7 @@ function Compare-Indicators {
     if ($script:Indicators.Total -eq 0) { throw "no indicators recognised in $Iocs" }
     if ($script:Indicators.Skipped) { Add-Partial "$($script:Indicators.Skipped) lines of your list were not understood" }
     Write-Log "comparing with $($script:Indicators.Total) indicators"
-    $ranked = @{}
+    $ranked = @{}; $told = @{}
     foreach ($f in @($script:Evidence['File ranking'])) { if ($f) { $ranked[$f.Path] = $true } }
     foreach ($name in @($script:Evidence.Keys)) {
         if ($name -eq 'Command history') { continue }   # Done while it was read.
@@ -2504,6 +2537,8 @@ function Compare-Indicators {
             if ($hits.Count -eq 0) { continue }
             $target = @($item.Path, $item.CommandLine, $item.Command, $item.Message, $item.Name, $values[0] | Where-Object { $_ })[0]
             if ($name -eq 'Network connections') { $target = "$($item.Remote):$($item.RemotePort) | $($item.Process) $($item.Path)" }
+            if ($told["$target`n$hits"]) { continue }   # Another check saw the same file.
+            $told["$target`n$hits"] = $true
             Add-Finding 95 'Your indicators' "On your indicator list ($($name.ToLowerInvariant()))" $target ($hits -join '; ')
             [pscustomobject]@{ Check = $name; Target = $target; Indicators = $hits }
         }
@@ -3013,6 +3048,8 @@ function Invoke-Main {
     Invoke-Check 'Autoruns' { Get-AutorunEvidence }
     Invoke-Check 'Windows folder' { foreach ($p in @(Get-ForeignSystemFiles)) { Add-Candidate $p 'system'; $p } }
 
+    # Containers and Windows Sandbox keep whole Windows systems of their own there.
+    $images = @("$env:ProgramData\Docker\windowsfilter", "$env:ProgramData\containerd\root", "$env:ProgramData\Microsoft\Windows\Containers" | Where-Object { [System.IO.Directory]::Exists($_) })
     Invoke-Check 'Program search' {
         $d = $script:SysDrive; $w = $script:WinDir
         # The last ones are searched first. Other folders at the top of the drive wait until the usual places are done.
@@ -3021,10 +3058,11 @@ function Invoke-Main {
                 Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } | ForEach-Object { $_.FullName } |
                 Where-Object { $usual -notcontains $_ -and $_ -notmatch '(?i)^.:\\(Windows|Program Files|Program Files \(x86\)|Recovery|System Volume Information|Windows\.old|\$WinREAgent|\$SysReset|Config\.Msi)$' })
         $roots = $rest + $usual + @("$w\Temp", "$w\Tasks", "$w\tracing", "$w\System32\spool\drivers\color", "$w\Fonts", "$w\debug")
-        # Containers and Windows Sandbox keep whole Windows systems of their own there.
-        $images = @("$env:ProgramData\Docker\windowsfilter", "$env:ProgramData\containerd\root", "$env:ProgramData\Microsoft\Windows\Containers" | Where-Object { [System.IO.Directory]::Exists($_) })
         foreach ($i in $images) { Write-Log "not searched: $i (container images)" }
-        foreach ($p in @(Find-ProgramFiles -Roots $roots -Skip (@($OutputRoot) + $images) -Minutes $MaxWalkMinutes)) { Add-Candidate $p 'found'; $p }
+        foreach ($p in @(Find-ProgramFiles -Roots $roots -Flat "$d\" -Skip (@($OutputRoot) + $images) -Minutes $MaxWalkMinutes)) { Add-Candidate $p 'found'; $p }
+    }
+    if ($script:Indicators -and $script:Indicators.name.Count) {
+        Invoke-Check 'File names' { Find-ListedName -Root "$($script:SysDrive)\" -Skip (@($OutputRoot) + $images) -Minutes $MaxWalkMinutes }
     }
     Invoke-Check 'File ranking' { Get-FileEvidence }
     Invoke-Check 'Your indicators' { Compare-Indicators }

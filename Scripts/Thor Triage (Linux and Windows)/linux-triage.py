@@ -80,10 +80,11 @@ try:
 except ImportError:
     sqlite3 = None
 
-VERSION = "2.1"
+VERSION = "2.1.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/")
 TEMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/shm/", "/run/user/")
+SCRIPT_NAME = re.compile(r"\.(sh|py|pl|rb|php|js)$")
 PROGRAM_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/lib/systemd", "/lib/systemd")
 SKIP_FS = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs",
            "configfs", "pstore", "bpf", "autofs", "mqueue", "hugetlbfs", "fusectl", "binfmt_misc", "nsfs",
@@ -217,6 +218,8 @@ class State(object):
         self.mounts = []          # (folder, file system type)
         self.bpf_pids = set()     # processes that hold eBPF programs
         self.iocs = None
+        self.peek_seconds = 60.0  # how long scripts in temporary folders may be read
+        self.not_peeked = 0
         self.ioc_lines_skipped = 0
         self.names = {}           # user ID -> user name
         self.now = time.time()    # for a mounted disk: when it was last in use
@@ -2009,6 +2012,7 @@ def find_files():
     start, denied, odd, drivers = time.time(), [], [], {}
     top = os.stat("/")
     stack, seen = [("/", top.st_dev, top.st_nlink)], set()
+    wanted = S.iocs["name"] if S.iocs else {}
     while stack:
         if time.time() - start > ARGS.walk_minutes * 60:
             partial("stopped after %d minutes with folders left; raise --walk-minutes" % ARGS.walk_minutes)
@@ -2039,6 +2043,8 @@ def find_files():
                     if path not in skip:
                         stack.append((path, info.st_dev, info.st_nlink))
                     continue
+                if e.name.lower() in wanted:
+                    yield {"file": path, "owner": user_name(info.st_uid), "mode": oct(info.st_mode & 0o7777), "kind": "on your list"}
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 row = look_at_file(path, e.name, info, owned)
@@ -2062,6 +2068,8 @@ def find_files():
         many = len(modules) > 50
         finding(35 if many else 60, "Kernel", "%d kernel module(s) from outside packages in %s" % (len(modules), folder), "\n".join(modules[:10]),
                 "Looks like a kernel that was built by hand" if many else "Confirm you built or installed it", "T1547.006")
+    if S.not_peeked:
+        partial("%d of very many scripts in temporary folders were not read" % S.not_peeked)
     if odd:
         finding(85, "Rootkit", "%d folder(s) contain a folder that is not listed" % len(odd), "\n".join(odd[:10]),
                 "The disk counts more folders inside than it shows. Check the disk from another system with --disk", "T1564.001")
@@ -2104,8 +2112,15 @@ def look_at_file(path, name, info, owned):
         return row if "kind" in row else None
     with open(path, "rb", opener=opener) as f:
         magic = f.read(4)
-    elf = magic == b"\x7fELF"
-    script = magic[:2] == b"#!"
+        elf, script = magic == b"\x7fELF", magic[:2] == b"#!"
+        if temp and not elf and not script and (runnable or SCRIPT_NAME.search(name)):
+            # "sh file" runs a script without a first line that says what it is, so only the rest of it can tell.
+            if S.peek_seconds <= 0:
+                S.not_peeked += 1
+            else:
+                began = time.time()
+                script = bool(risky_lines(magic + f.read(1 << 20)))
+                S.peek_seconds -= time.time() - began
     if not elf and not (script and (temp or special or path.startswith(SYSTEM_DIRS))):
         return row if caps else None
     candidate(path, "setuid" if special else "found")
@@ -2174,7 +2189,7 @@ def score_file(path, origins, packaged, recent, root_owned, conda=False):
 
 
 def looks_runnable(path, info):
-    if info.st_mode & 0o111 or re.search(r"\.(sh|py|pl|rb|php|js|so[.\d]*|bin|elf)$", path):
+    if info.st_mode & 0o111 or SCRIPT_NAME.search(path) or re.search(r"\.(so[.\d]*|bin|elf)$", path):
         return True
     try:
         with open(path, "rb") as f:
@@ -2192,18 +2207,34 @@ OWN_FILES = {
     "c356597b1efdf28febf1ee7bd7c2deb063efcd72df94765bf41e64d5e4db9637",  # 1.1 scan-disk.sh
     "fb2ecd9eb673c9d33c043d112f94c9dac449674a9407c34543ecedf568fef7d0",  # 2.0 linux-triage.py
     "f22482e198885344cb414acc0c4fe1a3f73c17c6413bebf376a03f2d291534aa",  # 2.0 tests/test_linux_triage.py
+    "b1ba89918754d26c71baf76a0969b06bd9271c04db4a1aac5aac9dc96c728701",  # 2.1 linux-triage.py
+    "3c3d57b068f889b347db952b53f5e4a6f8bbe1327b45146795396817e776b771",  # 2.1 scan-disk.sh
+    "d002c14b76ecd1c3d1a7cfe2b8ba4f2ca00f02e022660338294cf325db5655dd",  # 2.1 windows-disk.py
+    "650b231a99cb209268823253f87fad8ea67be67359bcd86d6382bd74f4b48325",  # 2.1 tests/fake_windows.py
+    "b429130dc9cba12ed77fc98bf4da9e16203e02c6ee7902a4119c48dc2ed9d783",  # 2.1 tests/own_hashes.py
+    "92c30799853e63a3efa2ca4498c6ca9fd28920231633f5086692a5ae21eb7b8b",  # 2.1 tests/test_linux_triage.py
+    "3121a1f43e3fdd29ff2ccf13824e93fbc074f39df4acfb41c2f62791030cd984",  # 2.1 tests/test_windows_disk.py
     "3c3d57b068f889b347db952b53f5e4a6f8bbe1327b45146795396817e776b771",  # scan-disk.sh
-    "3b904915e76e1cfd7b70056aa283cdbb9067776e33abc12ba30d365fdfe76d50",  # windows-disk.py
+    "6609839ee6372221cc9ed80fddf5883e4e10265877569fe74591e208a3a57857",  # windows-disk.py
     "650b231a99cb209268823253f87fad8ea67be67359bcd86d6382bd74f4b48325",  # tests/fake_windows.py
     "b429130dc9cba12ed77fc98bf4da9e16203e02c6ee7902a4119c48dc2ed9d783",  # tests/own_hashes.py
-    "92c30799853e63a3efa2ca4498c6ca9fd28920231633f5086692a5ae21eb7b8b",  # tests/test_linux_triage.py
-    "3121a1f43e3fdd29ff2ccf13824e93fbc074f39df4acfb41c2f62791030cd984",  # tests/test_windows_disk.py
+    "8587a37cb9bee327fbf2664117b2d00ead9f66dd34d32147ac44d71d3df1f4f8",  # tests/test_linux_triage.py
+    "56c18b56fa57b28f1ead3000e1ec147db4439608cc0ebc736b5bb1483a6be96f",  # tests/test_windows_disk.py
 }
 
 
 def plain_hash(path):
     """The SHA256 of a script. Other line ends do not change it."""
     return hashlib.sha256(read_bytes(path, 1 << 20).replace(b"\r", b"").strip()).hexdigest()
+
+
+def risky_lines(data):
+    """The suspicious commands in a script, as {reason: score}. Comments do not count."""
+    hits = {}
+    for line in plain(data).splitlines():
+        if not line.lstrip().startswith("#"):
+            hits.update(command_flags(line))
+    return hits
 
 
 def inspect_file(path, origins):
@@ -2217,10 +2248,7 @@ def inspect_file(path, origins):
                 points += 20
                 why.append("packed with UPX, which hides what is inside")
         elif set(origins) & (PERSIST | {"running", "setuid"}) or path.startswith(TEMP_DIRS):
-            hits = {}
-            for line in plain(head).splitlines():
-                if not line.lstrip().startswith("#"):
-                    hits.update(command_flags(line))
+            hits = risky_lines(head)
             if hits:
                 points += max(hits.values()) // 2
                 why.append("contains a command that " + ", ".join(sorted(hits)))
@@ -2463,6 +2491,7 @@ def load_iocs(path):
                     break
             else:
                 bad += 1
+    iocs["phrase"] = {name: note for name, note in iocs["name"].items() if re.search(r"[\s\"'=|&()<>]", name)}  # not one word in a command
     return iocs, bad
 
 
@@ -2518,6 +2547,9 @@ def ioc_hits(value):
         for word in re.findall(r"[^\s\\/\"'=;|&()<>]+", value):
             if word in S.iocs["name"]:
                 hits[word] = S.iocs["name"][word]
+        for name, note in S.iocs.get("phrase", {}).items():
+            if name in value and re.search(r"(?:^|[\\/\s\"'=])" + re.escape(name) + r"(?![\w.\-])", value):
+                hits[name] = note
     for url, note in S.iocs["url"].items():
         if url in value:
             hits[url] = note
@@ -2528,7 +2560,7 @@ def match_iocs():
     """Compare everything that was collected with your own list."""
     if not ARGS.iocs:
         raise NotNeeded("add --iocs FILE to use your own list")
-    counts = {k: len(v) for k, v in S.iocs.items() if v}
+    counts, told = {k: len(v) for k, v in S.iocs.items() if v and k != "phrase"}, set()
     if S.ioc_lines_skipped:
         partial("%d lines of your list were not understood" % S.ioc_lines_skipped)
     if not counts:
@@ -2544,6 +2576,9 @@ def match_iocs():
                 target = item.get("path") or item.get("command") or item.get("line") or item.get("file") or item.get("remote") or words[:300]
                 if name == "Network":
                     target = "%s:%s | %s" % (item["remote"], item["remote_port"], item["exe"] or item["process"])
+                if (str(target), tuple(hits)) in told:
+                    continue  # Another check saw the same file.
+                told.add((str(target), tuple(hits)))
                 finding(95, "Your indicators", "On your indicator list (%s)" % name.lower(), str(target), "; ".join(hits))
                 yield {"check": name, "target": str(target), "indicators": hits}
 

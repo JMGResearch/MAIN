@@ -27,7 +27,7 @@ Windows, in a PowerShell window opened as administrator:
 powershell -ExecutionPolicy Bypass -File .\Invoke-ThorTriage.ps1
 ```
 
-A run takes about 5 to 30 minutes, mostly depending on the number of files. Then open `report.html` in the new `run-...` folder.
+A run takes from less than a minute to about 30 minutes, mostly depending on the number of files. Then open `report.html` in the new `run-...` folder.
 
 ## Read the report
 
@@ -72,7 +72,7 @@ sudo python3 -I linux-triage.py --disk /mnt/disk
 
 ## Your own indicators
 
-Put hashes (MD5, SHA1 or SHA256), IP addresses, networks, domains or web addresses in a text file, one per line. `name:evil.exe` looks for a file name. Text after a comma or `#` is a note.
+Put hashes (MD5, SHA1 or SHA256), IP addresses, networks, domains or web addresses in a text file, one per line. `name:evil.exe` finds every file with that name. Text after a comma or `#` is a note.
 
 ```
 sudo python3 -I linux-triage.py --iocs list.txt
@@ -81,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-ThorTriage.ps1 -Iocs .\list.tx
 
 ## What is checked
 
-**Linux**: processes, network connections and open doors, hidden processes, kernel modules and settings, listings and socket tables compared in two ways to find a rootkit, systemd units, cron, startup files and about 40 other places that start programs, PAM, accounts, sudo rules, SSH keys and settings, hosts file, shell history, sign-ins, installs, browser extensions, containers, web shells, every system file against its package (apt, dnf, pacman, apk), programs that belong to no package, setuid programs and file capabilities.
+**Linux**: processes, network connections and open doors, hidden processes, kernel modules and settings, listings and socket tables compared in two ways to find a rootkit, systemd units, cron, startup files and about 40 other places that start programs, PAM, accounts, sudo rules, SSH keys and settings, hosts file, shell history, sign-ins, installs, browser extensions, containers, web shells, every system program and library against its package (apt, dnf, pacman, apk), programs that belong to no package, setuid programs and file capabilities.
 
 **Windows**: processes, network connections, forwarded ports, DNS, services, drivers with known holes, scheduled tasks and hidden tasks, registry autostart places, COM hijacks, WMI subscriptions, shortcuts, PowerShell profiles, accounts, sign-ins, cleared logs, PowerShell script logs, Defender alerts and exclusions, security settings, boot settings and EFI files, root certificates, hosts file, browser extensions, programs that ran, commands typed in PowerShell and in the Run box, downloaded files, signatures and renamed programs.
 

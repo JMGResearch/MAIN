@@ -476,6 +476,18 @@ class WindowsDiskTests(unittest.TestCase):
         history = {(r["path"].lower(), r["user"]): r for r in d.evidence("program-history")}
         self.assertEqual(history["c:\\program files\\nice\\nice.exe", "anna"]["how"], "opened, started")
 
+    def test_top_of_the_drive_and_names_on_your_list(self):
+        d = self.disk
+        d.write("dropped.exe", program("dropped"))
+        d.write("pagefile.sys", b"\0" * 4096)
+        d.write("Program Files/Nice/Notes for Anna.txt", "text")
+        d.write("Windows/System32/odd.cfg", "text")
+        self.assertEqual(d.run("--iocs", self.list_of("name:notes for anna.txt,seen elsewhere", "name:ODD.cfg", "name:dropped.exe")), 1)
+        self.assertEqual([(r["path"], r["score"]) for r in d.evidence("file-ranking") if r["path"].count("\\") == 1], [("C:\\dropped.exe", 30)])
+        self.assertIn("seen elsewhere", self.expect(95, "On your indicator list (file names)", "C:\\Program Files\\Nice\\Notes for Anna.txt")["reason"])
+        self.expect(95, "On your indicator list (file names)", "C:\\Windows\\System32\\odd.cfg")
+        self.assertEqual(len(d.find("On your indicator list", "C:\\dropped.exe")), 1)     # once, although two checks saw it
+
     def list_of(self, *lines):
         path = os.path.join(self.disk.top, "list.txt")
         with open(path, "w") as f:

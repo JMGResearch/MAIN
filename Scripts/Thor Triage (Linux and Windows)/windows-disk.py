@@ -1264,8 +1264,11 @@ OWN_TEXTS = {
     "4fa6e77939bb4c8d0f19be312572693359cea1a7d8eeebc0e4c26d68772d4d6d",  # 1.1 Invoke-ThorTriage.ps1
     "75bc2cfc65e7eacea6445541f4d2eb8e0643bb044acbeb6cc8ec373df912c0e1",  # 2.0 Invoke-ThorTriage.ps1
     "90ebc8fb55a00d83fad2e61f3cf3b0058e226e06ca79630c745832a72ef5fdcd",  # 2.0 tests/Test-WindowsTriage.ps1
-    "fa601e624972153d8567be97d566f916199b9db68a6824773f4830d99133ec84",  # Invoke-ThorTriage.ps1
-    "3bd9f9c1fff2292bae8432870e69dc4dde2820e24e7b583b6c348f7f4a670895",  # tests/Test-WindowsTriage.ps1
+    "3b904915e76e1cfd7b70056aa283cdbb9067776e33abc12ba30d365fdfe76d50",  # 2.1 windows-disk.py
+    "917809d31d353b4e8a28b5530a440de75cff64666b1c020d6a96e20db3650ebd",  # 2.1 Invoke-ThorTriage.ps1
+    "3bd9f9c1fff2292bae8432870e69dc4dde2820e24e7b583b6c348f7f4a670895",  # 2.1 tests/Test-WindowsTriage.ps1
+    "2c008ff4d9f37d3aa3bfacd576795411b411e77ffb143f89e192234b9de82dbd",  # Invoke-ThorTriage.ps1
+    "95a449f45813d08dfe88df91178e4671fb0aaa7f81666dc263d9556e8488c048",  # tests/Test-WindowsTriage.ps1
 }
 
 
@@ -2631,19 +2634,38 @@ def get_windows_files():
             yield {"path": win(path), "sha256": sha256, "signature": state, "signer": signer}
 
 
+def starts_like_a_program(path):
+    with open(path, "rb", opener=t.opener) as f:
+        return f.read(2) == b"MZ"
+
+
+def is_memory_copy(path):
+    """Windows keeps copies of the memory at the top of the drive. They are huge and nothing that runs."""
+    try:
+        return bool(re.search(r"(?i)[\\/](pagefile|hiberfil|swapfile)\.sys$", path)) and not starts_like_a_program(path)
+    except OSError:
+        return False  # Unknown, so whoever reads it next reports the problem.
+
+
+def container_images():
+    """Containers and Windows Sandbox keep whole Windows systems of their own there."""
+    return set(filter(None, map(locate, ("ProgramData\\Docker\\windowsfilter", "ProgramData\\containerd\\root", "ProgramData\\Microsoft\\Windows\\Containers"))))
+
+
 def find_files():
-    """Programs in the folders that malware can write to without administrator rights."""
+    """Programs at the top of the drive and in the folders that malware can write to without administrator rights."""
     start, found, busy = time.time(), 0, re.compile(r"(?i)[\\/](temp|tmp|public|downloads|desktop|roaming|perflogs|(programdata|local)[\\/][^\\/]+)$")
     top = locate("\\")
     rest = [os.path.join(top, n) for n in listing(top).values() if not SKIPPED_FOLDERS.match(n)]
     roots = [locate("Windows\\" + n) for n in ("Temp", "Tasks", "tracing", "System32\\spool\\drivers\\color", "Fonts", "debug")] + [p for p in rest if os.path.isdir(p) and not os.path.islink(p)]
     closed, peeked = [], 0
-    # Containers and Windows Sandbox keep whole Windows systems of their own there.
-    images = set(filter(None, map(locate, ("ProgramData\\Docker\\windowsfilter", "ProgramData\\containerd\\root", "ProgramData\\Microsoft\\Windows\\Containers"))))
+    images = container_images()
     for folder in sorted(images):
         t.log("not searched: %s (container images)" % win(folder))
-    for root in filter(None, roots):
-        for folder, folders, names in os.walk(root, onerror=lambda e: closed.append(win(e.filename))):
+    walks = [[(top, [], [n for n in listing(top).values() if not is_memory_copy(os.path.join(top, n))])]]
+    walks += [os.walk(root, onerror=lambda e: closed.append(win(e.filename))) for root in filter(None, roots)]
+    for walk in walks:
+        for folder, folders, names in walk:
             folders[:] = [n for n in folders if os.path.join(folder, n) not in images]
             if time.time() - start > t.ARGS.walk_minutes * 60:
                 t.partial("stopped after %d minutes with folders left; raise --walk-minutes" % t.ARGS.walk_minutes)
@@ -2663,9 +2685,8 @@ def find_files():
                         continue
                     if not program:
                         peeked += 1
-                        with open(path, "rb", opener=t.opener) as f:
-                            if f.read(2) != b"MZ":
-                                continue
+                        if not starts_like_a_program(path):
+                            continue
                 except OSError:
                     closed.append(win(path))
                     continue
@@ -2675,6 +2696,21 @@ def find_files():
         t.partial("%d folders or files could not be read, e.g. %s" % (len(closed), ", ".join(closed[:3])))
     t.log("%d programs and scripts found" % found)
     return [{"files": found}]
+
+
+def find_listed_names():
+    """Files anywhere on the disk whose name is on your list. Nothing but the names is read."""
+    start, images, closed, windows = time.time(), container_images(), [], locate("Windows")
+    for folder, folders, names in os.walk(locate("\\"), onerror=lambda e: closed.append(win(e.filename))):
+        folders[:] = sorted((n for n in folders if os.path.join(folder, n) not in images), key=lambda n: os.path.join(folder, n) == windows)  # Windows comes last
+        if time.time() - start > t.ARGS.walk_minutes * 60:
+            t.partial("stopped after %d minutes with folders left; raise --walk-minutes" % t.ARGS.walk_minutes)
+            break
+        for name in names:
+            if name.lower() in t.S.iocs["name"]:
+                yield {"path": win(os.path.join(folder, name))}
+    if closed:
+        t.partial("%d folders could not be read, e.g. %s" % (len(closed), ", ".join(closed[:3])))
 
 
 # Microsoft never signed these. They come with its tools for programmers.
@@ -2855,5 +2891,7 @@ def run_checks():
             ("Security settings", get_settings, 5), ("Defender", get_defender, 5), ("Hosts file", get_hosts, 5), ("Command history", get_history, 5),
             ("Root certificates", get_root_certificates, 5), ("Browser extensions", get_browser_extensions, 5), ("Installed programs", get_software, 5),
             ("Event logs", get_events, 20), ("Program history", get_programs_run, 5), ("Windows folder", get_windows_files, 20),
-            ("File search", find_files, t.ARGS.walk_minutes + 2), ("File ranking", rank_files, 40)):
+            ("File search", find_files, t.ARGS.walk_minutes + 2), ("File names", find_listed_names, t.ARGS.walk_minutes + 2), ("File ranking", rank_files, 40)):
+        if name == "File names" and not (t.S.iocs and t.S.iocs["name"]):
+            continue  # Only for names on your own list.
         t.check(name, lambda: with_damage(func), minutes=minutes)

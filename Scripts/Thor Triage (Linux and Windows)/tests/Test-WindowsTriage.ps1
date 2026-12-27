@@ -253,7 +253,7 @@ Test-That 'a library that shadows a Windows one is reported' { (Get-Score 'C:\Us
 
 # ---- Indicators ----
 $list = Join-Path ([System.IO.Path]::GetTempPath()) "iocs-$PID.txt"
-[System.IO.File]::WriteAllText($list, (@('# a comment', ('AB' * 32), '198.51.100.7,known server', '203.0.113.0/24', 'hxxp://bad[.]invalid/x/y', 'evil.invalid;stealer', 'name:dropper.exe', '127.0.0.1', '???') -join "`r`n"))
+[System.IO.File]::WriteAllText($list, (@('# a comment', ('AB' * 32), '198.51.100.7,known server', '203.0.113.0/24', 'hxxp://bad[.]invalid/x/y', 'evil.invalid;stealer', 'name:dropper.exe', 'name:secret plans.txt', '127.0.0.1', '???') -join "`r`n"))
 $script:Indicators = Import-Indicators $list
 [System.IO.File]::Delete($list)
 Test-That 'crafted text cannot stall the search for them' {
@@ -261,21 +261,34 @@ Test-That 'crafted text cannot stall the search for them' {
     foreach ($t in ('a.b.c.' * 20000), ('x' * 200000), ('1.' * 60000)) { if ("$(Find-Indicator "$t evil.invalid")" -ne 'evil.invalid (stealer)') { return $false } }
     $w.Elapsed.TotalSeconds -lt 20
 }
-Test-That 'indicator list is read' { $script:Indicators.Total -eq 6 -and $script:Indicators.Skipped -eq 2 }
+Test-That 'indicator list is read' { $script:Indicators.Total -eq 7 -and $script:Indicators.Skipped -eq 2 }
 Test-That 'indicators are found' {
     @(Find-Indicator 'x connects to 198.51.100.7:443').Count -eq 1 -and @(Find-Indicator 'to 203.0.113.77').Count -eq 1 -and
     @(Find-Indicator 'a.b.evil.invalid').Count -eq 1 -and @(Find-Indicator 'get http://bad.invalid/x/y?z').Count -eq 1 -and
-    @(Find-Indicator 'C:\Users\x\Dropper.exe').Count -eq 1 -and @(Find-Indicator ('ab' * 32)).Count -eq 1
+    @(Find-Indicator 'C:\Users\x\Dropper.exe').Count -eq 1 -and @(Find-Indicator ('ab' * 32)).Count -eq 1 -and
+    @(Find-Indicator 'notepad "D:\x\Secret Plans.txt"').Count -eq 1
 }
 Test-That 'near misses are not' {
     @(Find-Indicator '198.51.100.70').Count -eq 0 -and @(Find-Indicator 'notevil.invalid').Count -eq 0 -and
+    @(Find-Indicator 'D:\top-secret plans.txt').Count -eq 0 -and @(Find-Indicator 'D:\secret plans.txt.bak').Count -eq 0 -and
     @(Find-Indicator 'evil.invalid.example').Count -eq 0 -and @(Find-Indicator 'mydropper.exe').Count -eq 0 -and @(Find-Indicator '203.0.114.1').Count -eq 0
 }
 Test-That 'the note of an indicator is shown' { @(Find-Indicator '198.51.100.7')[0] -match 'known server' }
 $Iocs = 'list'; $script:Findings.Clear()
 $script:Evidence['File ranking'] = @([pscustomobject]@{ Path = 'C:\a\dropper.exe' }); $script:Evidence['Program search'] = @('C:\a\dropper.exe', 'C:\b\dropper.exe', 'C:\b\fine.exe')
+$script:Evidence['File names'] = @('C:\a\dropper.exe', 'C:\b\dropper.exe', 'C:\c\Secret Plans.txt')
 [void]@(Compare-Indicators)
-Test-That 'a file on the list is reported once per place' { (@($script:Findings | ForEach-Object { $_.Target } | Sort-Object) -join '|') -eq 'C:\a\dropper.exe|C:\b\dropper.exe' }
+Test-That 'a file on the list is reported once per place' { (@($script:Findings | ForEach-Object { $_.Target } | Sort-Object) -join '|') -eq 'C:\a\dropper.exe|C:\b\dropper.exe|C:\c\Secret Plans.txt' }
+$tree = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), "names-$PID")
+foreach ($f in 'top.exe', 'pagefile.sys', 'a/inner.exe', 'a/b/Secret Plans.txt', 'a/b/other.txt', 'left out/Secret Plans.txt') {
+    $f = [System.IO.Path]::Combine($tree, $f); [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($f)); [System.IO.File]::WriteAllText($f, 'text')
+}
+Test-That 'programs at the top of the drive are looked at, without its folders and the copies of the memory' { "$(Find-ProgramFiles -Flat $tree -Minutes 1 | ForEach-Object { Split-Path $_ -Leaf })" -eq 'top.exe' }
+Test-That 'every file with a name on the list is found' {
+    $found = @(Find-ListedName -Root $tree -Skip ([System.IO.Path]::Combine($tree, 'left out')) -Minutes 1)
+    $found.Count -eq 1 -and $found[0] -like '*Secret Plans.txt' -and $found[0] -notlike '*left out*'
+}
+Remove-Item -LiteralPath $tree -Recurse -Force
 $script:Indicators = $null; $Iocs = ''; $script:Evidence.Clear(); $script:Findings.Clear()
 
 # ---- Processes, with made-up ones ----
@@ -511,7 +524,8 @@ try {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($startup)
     $link.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $link.Arguments = $encoded.Substring(15); $link.Save()
     # Defender takes some of these for the real thing.
-    $planted = "$desktop\triage-test blanks.lnk", "$downloads\triage-test invoice.pdf.lnk", "$desktop\triage-test.url"
+    $topFile = "$env:SystemDrive\triage-test-top.exe"
+    $planted = "$desktop\triage-test blanks.lnk", "$downloads\triage-test invoice.pdf.lnk", "$desktop\triage-test.url", $topFile
     Add-MpPreference -ExclusionPath $planted -ErrorAction SilentlyContinue
     foreach ($l in @("$desktop\triage-test blanks.lnk", ((' ' * 300) + '/c rem nothing')), @("$downloads\triage-test invoice.pdf.lnk", '/c rem nothing')) {
         $link = (New-Object -ComObject WScript.Shell).CreateShortcut($l[0])
@@ -536,7 +550,8 @@ try {
     [void](& net.exe user 'triagetest$' ('Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)) /add)
     Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue
     $iocs = "$dir\list.txt"
-    Set-Content -LiteralPath $iocs -Value "$((Get-FileHash "$dir\plain.exe").Hash),made-up malware", "$((Get-FileHash "$dir\shell.dll" -Algorithm MD5).Hash)", 'virustotal.invalid', 'name:triage-test-debugger.exe'
+    Set-Content -LiteralPath $iocs -Value "$((Get-FileHash "$dir\plain.exe").Hash),made-up malware", "$((Get-FileHash "$dir\shell.dll" -Algorithm MD5).Hash)", 'virustotal.invalid', 'name:triage-test-debugger.exe', 'name:triage listed name.txt'
+    [System.IO.File]::WriteAllText("$dir\Triage Listed Name.txt", 'text'); [System.IO.File]::Copy("$dir\plain.exe", $topFile, $true)
 
     # The hidden task is looked for in a copy of the task list, because the real one is locked.
     $script:TaskCache = $fakeCache; $script:Findings.Clear()
@@ -600,6 +615,8 @@ try {
     Test-Found 80 'Account name is made to stay hidden: triagetest$'
     Test-Found 95 'On your indicator list*' "$dir\plain.exe*" '*made-up malware*'
     Test-Found 95 'On your indicator list*' "$dir\shell.dll*"
+    Test-Found 95 'On your indicator list (file ranking)' "$topFile*" '*made-up malware*'
+    Test-Found 95 'On your indicator list (file names)' "$dir\Triage Listed Name.txt"
     Test-Found 95 'On your indicator list*' '*' '*virustotal.invalid*'
     Test-Found 95 'On your indicator list*' '*' '*triage-test-debugger.exe*'
     Test-That 'an entry that was switched off is listed but not reported' { -not @($script:Report.Findings | Where-Object { $_.Target -like '*switched-off*' }).Count -and [System.IO.File]::ReadAllText("$($script:Folder)\evidence\autoruns.json") -match 'switched-off' }
