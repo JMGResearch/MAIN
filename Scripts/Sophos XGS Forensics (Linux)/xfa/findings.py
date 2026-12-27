@@ -189,5 +189,8 @@ class Findings:
                     "harmless explanation. Review every HIGH finding and its evidence.")
         if c["MEDIUM"]:
             return "INDICATORS WORTH REVIEW: nothing clearly malicious, but some findings need a closer look."
+        if any(n["area"] == "system files" and n["status"] == "missing" for n in self.coverage):
+            return ("ONLY PARTLY EXAMINED: nothing known to be bad in the files that could be read, but the firewall's system files (programs, "
+                    "accounts, start scripts) are not among them. This does not prove the firewall is clean: check the coverage notes.")
         return ("NO KNOWN INDICATORS FOUND. This does not prove the firewall is clean: check the coverage notes for "
                 "what could not be examined.")

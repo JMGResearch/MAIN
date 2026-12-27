@@ -65,6 +65,22 @@ class TableTests(H.TempCase):
             fh.write("device size: 1 sectors (probed)\nsector size: 4096 bytes (probed)\n")
         self.assertEqual((D.sector_size(self.tmp, "sda"), D.sector_size(self.tmp, "sdb"), D.sector_size("", "sda")), (4096, 0, 0))
 
+    def test_header_with_numbers_that_lead_nowhere(self):
+        p = self.image("ext", 4 << 20)
+        fakefw.sh("mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", p)
+        with open(p, "r+b") as fh:
+            self.assertEqual((D.Header(fh, "ext", 0).size, D.Header(fh, "ext", 0).gone), (4 << 20, False))
+            fh.seek(1024 + 96)
+            fh.write(struct.pack("<I", D.le(D.at(fh, 1024 + 96, 4), 0, 4) | 0x80))
+            fh.seek(1024 + 254)
+            fh.write(struct.pack("<H", 64))
+            for block in (fakefw.file_entry(), b"\xff" * 4096):     # beyond what a file can have, and beyond what a number can hold
+                fh.seek(4096)
+                fh.write(block)
+                fh.flush()
+                self.assertTrue(D.Header(fh, "ext", 0).gone)
+            self.assertEqual(D.at(fh, -1, 4) + D.at(fh, 1 << 62, 4) + D.at(fh, 1 << 70, 4), b"")
+
     def test_no_table_and_an_endless_chain(self):
         self.assertEqual(self.read(self.image("none", 1 << 20)), ("none", [("sda", 0, 1 << 20)]))
         p = self.image("loop")
@@ -180,6 +196,12 @@ class DiskRuns(H.TempCase):
         fakefw.stick_folder(p("s_hidden"), p("hidden.img"), hw, compress=True)
         with open(p("s_hidden/sda.dc3dd.log"), "w") as fh:
             fh.write("sector size: 4096 bytes (probed)\n")
+        shutil.copyfile(p("hidden.img"), p("damaged.img"))
+        r = random.Random(5)
+        with open(p("damaged.img"), "r+b") as fh:
+            for _ in range(1500):
+                fh.seek(r.randrange(300, os.path.getsize(p("damaged.img")) // 4096) * 4096)
+                fh.write(r.getrandbits(8 * 4096).to_bytes(4096, "little"))
         with open(p("dark.img"), "wb") as fh:
             fh.write(random.Random(3).getrandbits(8 << 23).to_bytes(8 << 20, "little"))
         fakefw.stick_folder(p("s_clean"), p("clean.img"), hw)
@@ -219,6 +241,7 @@ class DiskRuns(H.TempCase):
             "noroot": ["--image", p("noroot.img")],
             "hidden": ["--usb", p("s_hidden")],
             "dark": ["--image", p("dark.img")],
+            "damaged": ["--image", p("damaged.img")],
             "big": ["--image", p("big.img"), "--no-carve"],
             "nested": ["--image", p("nested.img")],
             "changed": ["--usb", p("s_changed")],
@@ -331,6 +354,11 @@ class DiskRuns(H.TempCase):
         self.assertTrue(res["verdict"].startswith("NOT EXAMINED"), res["verdict"])
         self.assertEqual(self.read("dark", "collected/logs/listing.txt").strip(), "")       # not the workstation's own folders
 
+    def test_badly_damaged_disk_still_ends_with_a_report(self):
+        self.result("damaged")
+        self.assertNotIn("Traceback", self.read("damaged", "logs/disk_prepare.log") + self.read("damaged", "logs/disk_search.log"))
+        self.assertIn("/content", self.places("damaged").values())
+
     def test_text_around_a_value(self):
         from xfa.checks import raw_context
         names = {"2own", ".pg.sh", ".post_mi", "/tmp/.a.pgsql"}
@@ -346,6 +374,7 @@ class DiskRuns(H.TempCase):
         res = self.result("noroot")
         gaps = {c["area"] for c in res["coverage"] if c["status"] == "missing"}
         self.assertIn("system files", gaps)
+        self.assertTrue(res["verdict"].startswith("ONLY PARTLY EXAMINED"), res["verdict"])
         self.assertEqual(self.places("noroot"), {"noroot1": "/boot", "noroot2": "/conf", "noroot3": "/var", "noroot4": "encrypted", "noroot5": "swap"})
 
     def test_changed_and_incomplete_copy_is_refused_trust(self):

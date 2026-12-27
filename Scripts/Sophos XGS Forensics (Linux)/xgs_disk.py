@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -135,7 +136,11 @@ class Part:
 
 
 def at(fh, off: int, n: int) -> bytes:
-    fh.seek(off)
+    """n bytes from this place, or nothing: numbers from a damaged header can lead to places no file can have"""
+    try:
+        fh.seek(off)
+    except (OSError, ValueError, OverflowError):
+        return b""
     return fh.read(n)
 
 
@@ -545,15 +550,18 @@ def compose(trees: List[Tuple[str, Optional[str], str]], root: str) -> Dict[str,
             busy = {r for _, r, _ in trees if r}
             for entry in sorted(os.listdir(folder)):
                 src, dst = os.path.join(folder, entry), os.path.join(root, entry)
-                if os.path.islink(src):
-                    os.symlink(os.readlink(src), dst)
-                elif os.path.isdir(src):
-                    os.mkdir(dst)
-                    if entry not in busy or os.listdir(src):    # an empty folder is the place where the partition gets mounted
+                try:
+                    if os.path.islink(src):
+                        os.symlink(os.readlink(src), dst)
+                    elif os.path.isdir(src):
+                        os.mkdir(dst)
+                        if entry not in busy or os.listdir(src):    # an empty folder is the place where the partition gets mounted
+                            bind(src, dst)
+                    elif os.path.isfile(src):
+                        open(dst, "w").close()
                         bind(src, dst)
-                elif os.path.isfile(src):
-                    open(dst, "w").close()
-                    bind(src, dst)
+                except OSError as e:
+                    say("  %s of %s is damaged: %s" % (sanitize("/" + entry, 100), name, e.strerror))
             continue
         where = role if role and role not in taken else name
         taken.add(where)
@@ -631,9 +639,10 @@ def unlisted(image: str, disk: str, size: int, parts: List[Part], folder: str, c
         heads = [(off, kind, Header(fh, kind, off)) for off, kind in found]
         heads = [(off, kind, h) for off, kind, h in heads if h.size]
         inner: Dict[str, Dict[int, str]] = {}
-        for n, (off, kind, h) in enumerate(heads):
+
+        def look(n: int, off: int, kind: str, h: Header) -> str:
             around = [p for p in out if p.start < off < p.start + p.size]
-            why = ""
+            why = "does not fit on the disk" if off + h.size > size else ""
             for p in around:        # the start of an image file; it is opened with the other files
                 path = inner.get(p.name, {}).get(off)
                 if path and kind in ("swap", "luks"):
@@ -664,6 +673,12 @@ def unlisted(image: str, disk: str, size: int, parts: List[Part], folder: str, c
                 if kind in MOUNTABLE:
                     where = os.path.join(folder, p.name)
                     err = mount(image, kind, where, off, h.size)
+                    try:
+                        os.listdir(where if not err else folder)
+                    except OSError as e:        # a leftover whose top folder was overwritten
+                        err = "its top folder is damaged: %s" % e.strerror
+                        run(["umount", "--", where])
+                        os.rmdir(where)
                     if err:
                         why, p.role = "cannot be mounted: " + err, "unreadable"
                         p.detail += ("; " if p.detail else "") + why
@@ -676,7 +691,16 @@ def unlisted(image: str, disk: str, size: int, parts: List[Part], folder: str, c
                         inner[p.name] = owners(p.dev, off, [o for o, _, _ in heads[n + 1:] if off < o < off + h.size][:20000])
                     except subprocess.SubprocessError as e:
                         c.note("partial", "file system %s" % p.name, "its files could not be assigned to places on the disk: %s" % e)
-            rows.append((disk, off, kind, h.size, h.used, why or "opened as " + p.name))
+            return why or "opened as " + p.name
+
+        for n, (off, kind, h) in enumerate(heads):
+            try:
+                result = look(n, off, kind, h)
+            except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:      # go on with the others
+                traceback.print_exc()
+                result = "failed: %s" % e
+                c.note("partial", "%s file system at %d of %s" % (kind, off, disk), "it could not be examined: %s" % sanitize(str(e), 200))
+            rows.append((disk, off, kind, h.size, h.used, result))
     # the length of an encrypted volume is not in its header: it ends where the next file system starts
     starts = sorted([p.start for p in parts if p.mnt or p.kind == "swap"] + [p.start for p in out] + [size])
     for p in out:
@@ -766,7 +790,11 @@ def cmd_prepare(a) -> int:
                     p.detail, p.role = (p.detail + "; " if p.detail else "") + "cannot be mounted: " + err, "unreadable"
                 else:
                     p.mnt, p.dev = where, loop_of(where)
-        parts += unlisted(image, disk, size, parts, parts_dir, c)
+        try:
+            parts += unlisted(image, disk, size, parts, parts_dir, c)
+        except (OSError, ValueError, OverflowError, subprocess.SubprocessError) as e:      # go on with what the partition table lists
+            traceback.print_exc()
+            c.note("partial", "file systems outside the partition table", "the search stopped early: %s" % e)
         trees += [(p.name, role_of(p.mnt, p.last), p.mnt) for p in parts if p.mnt]
         layout.append({"disk": disk, "image": image, "size": size, "scheme": scheme,
                        "parts": [dict(vars(p), ident=p.ident[:16].hex(), listed="_unlisted" not in p.name) for p in parts]})
@@ -1168,6 +1196,7 @@ def main(argv=None) -> int:
     try:
         return a.func(a)
     except (OSError, subprocess.SubprocessError) as e:
+        traceback.print_exc()
         say("error: %s" % e)
         return 1
 
