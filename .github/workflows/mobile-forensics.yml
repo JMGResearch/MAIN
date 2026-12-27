@@ -16,6 +16,7 @@ permissions:
   contents: read
 
 env:
+  GIT_DEFAULT_HASH: sha256   # this repository has SHA-256 commit IDs; checkout would set up a SHA-1 copy
   MVT_VERSION: "2026.12.17"
 
 jobs:
