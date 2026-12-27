@@ -82,7 +82,7 @@ try:
 except ImportError:
     sqlite3 = None
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 KEY_FILE = "/etc/thor-triage.key"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSTEM_DIRS = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/lib32/")
@@ -247,10 +247,17 @@ def log(message, level="INFO"):
     line = "[%s] [%s] %s" % (time.strftime("%H:%M:%S"), level, message)
     line = "".join(c if c.isprintable() else "?" for c in line)
     color = {"ERROR": "31", "WARN": "33", "OK": "32"}.get(level, "36")
-    print("\033[%sm%s\033[0m" % (color, line) if sys.stdout.isatty() else line, flush=True)
+    print("\r\033[K\033[%sm%s\033[0m" % (color, line) if sys.stdout.isatty() else line, flush=True)
     if S.log_handle:
         S.log_handle.write(line + "\n")
         S.log_handle.flush()
+
+
+def progress(message):
+    """Shows on a terminal what a long step is doing right now. The next message or log line takes its place."""
+    if sys.stdout.isatty():
+        line = "".join(c if " " <= c <= "~" else "?" for c in message)
+        print("\r\033[K" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
 
 
 def text(raw):
@@ -2230,7 +2237,7 @@ OWN_FILES = {
     "6609839ee6372221cc9ed80fddf5883e4e10265877569fe74591e208a3a57857",  # windows-disk.py
     "650b231a99cb209268823253f87fad8ea67be67359bcd86d6382bd74f4b48325",  # tests/fake_windows.py
     "43277facb0fa26b5eb69cc4afe16b4868977c9b5be52a672e29cceed0a80cae3",  # tests/own_hashes.py
-    "e29295918002a6d16d2e9314c1c435a43cef295a77ca4bc8d2baaa7d450b02af",  # tests/test_linux_triage.py
+    "e338a07df330eb3432c356ae42de3b8511ad14e60d833b705d732d5a049b74bb",  # tests/test_linux_triage.py
     "56c18b56fa57b28f1ead3000e1ec147db4439608cc0ebc736b5bb1483a6be96f",  # tests/test_windows_disk.py
 }
 
@@ -2661,6 +2668,10 @@ def virustotal():
         partial("the VirusTotal cache was damaged and was rebuilt")
     if cache["day"] != today:
         cache.update(day=today, used=0)
+    new = sum(1 for sha in groups if cache["entries"].get(sha, {"day": ""})["day"] < oldest)
+    new = min(new, ARGS.max_vt, max(0, ARGS.vt_per_day - cache["used"]))
+    if new > 1:
+        log("asking VirusTotal about %d files, this takes about %d min" % (new, 1 + new * (60 / ARGS.vt_per_minute + 0.5) // 60))
     asked = errors = left = 0
     stop, last = "", 0
     for sha, rows in sorted(groups.items(), key=lambda kv: -max(r["score"] for r in kv[1])):
@@ -2673,6 +2684,7 @@ def virustotal():
             if stop:
                 left += 1
                 continue
+            progress("VirusTotal: file %d of %d" % (asked + 1, new))
             time.sleep(max(0, last + 60.0 / ARGS.vt_per_minute + 0.5 - time.time()) if last else 0)
             last = time.time()
             hit = vt_report(sha, key)
@@ -2739,6 +2751,13 @@ def thor_results(path):
                 "These files are exactly what their packages installed, such as Metasploit or Exploit-DB")
 
 
+def last_line(path):
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - 4096))
+        lines = [line.strip() for line in re.split(r"[\r\n]+", text(f.read())) if line.strip()]
+    return lines[-1] if lines else "starting"
+
+
 def run_thor():
     if not ARGS.thor:
         raise NotNeeded("add --thor to run it")
@@ -2748,10 +2767,21 @@ def run_thor():
     out = os.path.join(S.evidence_dir, "thor")
     os.mkdir(out, 0o700)
     console = os.path.join(out, "console.txt")
-    log("THOR is running, this can take hours. Progress: " + console)
+    log("THOR is running, this can take hours. Ctrl-C stops only THOR. All of its output: " + console)
     with open(console, "wb") as f:
-        code = subprocess.call([exe, "-e", out, "--no-tui", "--no-color"] + ARGS.thor_args.split(),
-                               cwd=ARGS.thor_dir, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+        start = time.time()
+        thor = subprocess.Popen([exe, "-e", out, "--no-tui", "--no-color"] + ARGS.thor_args.split(),
+                                cwd=ARGS.thor_dir, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+        try:
+            while thor.poll() is None:
+                progress("THOR is working, %d min so far: %s" % ((time.time() - start) / 60, last_line(console)))
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    thor.wait(timeout=2)
+        except BaseException:  # Such as Ctrl-C
+            thor.kill()
+            thor.wait()
+            raise
+        code = thor.returncode
     if code != 0 or "Thor Scan finished" not in read(console, 1 << 30):
         partial("THOR stopped early (exit code %d), see console.txt" % code)
     results = glob.glob(os.path.join(out, "*.jsonl"))

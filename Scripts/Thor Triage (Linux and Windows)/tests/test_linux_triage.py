@@ -702,6 +702,62 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(start("quick", TEST_UID="0"), ["options:"])                                       # no browser as root
         self.assertEqual(start("quick", DISPLAY=""), ["options:"])                                         # no desktop
 
+    def thor(self, body):
+        """Runs THOR with a script in its place. Returns the results and what a terminal shows."""
+        top = tempfile.mkdtemp(prefix="triage-test-")
+        self.addCleanup(shutil.rmtree, top)
+        with open(os.path.join(top, "thor-lite-linux-64"), "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(f.name, 0o755)
+        triage.ARGS.thor, triage.ARGS.thor_dir, triage.S.evidence_dir = True, top, top
+        screen = io.StringIO()
+        screen.isatty = lambda: True
+        with contextlib.redirect_stdout(screen):
+            try:
+                results = list(triage.run_thor())
+            except KeyboardInterrupt:
+                results = "stopped"
+        return results, screen.getvalue()
+
+    def test_thor_shows_what_it_is_doing(self):
+        results, screen = self.thor("printf 'one\\nScanning /tmp/\\033[31mred\\n'; sleep 3; : > \"$2/scan.jsonl\"; echo Thor Scan finished\n")
+        self.assertEqual((results, triage.S.partial), ([], []))
+        self.assertIn("\r\033[KTHOR is working, 0 min so far: Scanning /tmp/?[31mred", screen)
+
+    def test_stopping_thor(self):
+        shown = []
+
+        def stop(message):
+            shown.append(message)
+            if len(shown) == 2:
+                raise KeyboardInterrupt
+        before, triage.progress = triage.progress, stop
+        try:
+            start = time.time()
+            self.assertEqual(self.thor("echo $$ > \"$2/pid\"; exec sleep 60\n")[0], "stopped")
+        finally:
+            triage.progress = before
+        self.assertLess(time.time() - start, 20)
+        with open(os.path.join(triage.S.evidence_dir, "thor", "pid")) as f:
+            self.assertFalse(os.path.exists("/proc/" + f.read().strip()))  # It is not left running.
+
+    def test_virustotal_says_how_long_it_takes(self):
+        top = tempfile.mkdtemp(prefix="triage-test-")
+        self.addCleanup(shutil.rmtree, top)
+        triage.ARGS.output, triage.S.vt_key = top, "key"
+        triage.S.evidence["File ranking"] = [{"sha256": "%064x" % n, "score": 50, "origins": {"found"}, "reasons": []} for n in range(5)]
+        lookup, sleep = triage.vt_report, time.sleep
+        triage.vt_report, time.sleep = lambda sha, key: {"state": "NOT_FOUND"}, lambda seconds: None
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(len(list(triage.virustotal())), 5)
+                first = said.getvalue()
+                self.assertEqual(len(list(triage.virustotal())), 5)
+        finally:
+            triage.vt_report, time.sleep = lookup, sleep
+        self.assertIn("asking VirusTotal about 5 files, this takes about 2 min", first)
+        self.assertEqual(said.getvalue(), first)  # The second time all answers are saved already.
+
     def test_saved_key(self):
         with tempfile.NamedTemporaryFile("w") as f:
             f.write("  0123abcd\n")
