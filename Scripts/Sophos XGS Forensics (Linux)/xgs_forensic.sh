@@ -350,7 +350,7 @@ if [ "$USB" -eq 1 ]; then
       USB_SRC="$(lsblk -lnpo NAME,LABEL -- "$USB_SRC" | awk '$2 == "XGSDATA" { print $1 }')"
       [ -n "$USB_SRC" ] || stop "this disk has no partition named XGSDATA"
     fi
-    at="$(findmnt -nro TARGET -S "$USB_SRC" | head -n 1)"
+    at="$(findmnt -nlo TARGET -S "$USB_SRC" | head -n 1)"
     if [ -n "$at" ]; then
       echo "The stick is already mounted at $at, perhaps writable. It is only read from here on." >&2
       USB_SRC="$at"

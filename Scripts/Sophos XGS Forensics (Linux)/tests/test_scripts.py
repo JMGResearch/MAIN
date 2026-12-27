@@ -80,6 +80,31 @@ class ScriptTests(H.TempCase):
         self.assertEqual(fakefw.digest(plain), before)
         self.assertFalse(os.path.exists(plain + "2"))
 
+    def test_what_a_kali_mirror_does_not_deliver_comes_from_kali(self):
+        names = {n: os.path.join(self.tmp, n) for n in ("release", "helper", "asked", "known", "debs")}
+        body = re.search(r"(?ms)^from_kali\(\).*?^}$", text(BUILDER)).group(0)
+        body = body.replace("/etc/os-release", names["release"]).replace("/usr/lib/apt/apt-helper", names["helper"])
+        with open(names["helper"], "w") as fh:
+            fh.write('#!/bin/sh\necho "$@" >>"%s"\n' % names["asked"])
+        os.chmod(names["helper"], 0o755)
+        with open(names["known"], "w") as fh:           # what apt-get download --print-uris prints
+            fh.write("'http://http.kali.org/kali/pool/main/a/a_1%2b1_amd64.deb' a_1+1_amd64.deb 4 SHA256:aa\n"
+                     "'http://m.example/x/kali/pool/main/b/b_2_amd64.deb' b_2_amd64.deb 5 SHA256:bb\n"
+                     "'http://m.example/x/kali/pool/main/c/c_3_amd64.deb' c_3_amd64.deb 5 SHA512:cc\n"
+                     "'http://m.example/x/kali/pool/main/d/d_4_amd64.deb' d_4_amd64.deb 5 MD5Sum:dd\n")
+        os.mkdir(names["debs"])
+        for name, data in (("b_2_amd64.deb", "12345"), ("c_3_amd64.deb", "123")):       # complete, and cut off
+            with open(os.path.join(names["debs"], name), "w") as fh:
+                fh.write(data)
+        run = 'info() { :; }; apt-get() { cat "%s"; }\n%s\nfrom_kali "%s" a b c d\n' % (names["known"], body, names["debs"])
+        for system, want in (("debian", ""), ("kali", "-q=2 download-file https://kali.download/kali/pool/main/a/a_1%2b1_amd64.deb {0}/a_1+1_amd64.deb SHA256:aa\n"
+                                                      "-q=2 download-file https://kali.download/kali/pool/main/c/c_3_amd64.deb {0}/c_3_amd64.deb SHA512:cc\n".format(names["debs"]))):
+            with open(names["release"], "w") as fh:
+                fh.write("NAME=x\nID=%s\n" % system)
+            open(names["asked"], "w").close()
+            rc, out = bash("-euo", "pipefail", "-c", run)
+            self.assertEqual((rc, out, text(names["asked"])), (0, "", want), system)
+
     @unittest.skipUnless(shutil.which("busybox"), "busybox is not installed")
     def test_collector_gives_the_same_result_everywhere(self):
         """In every shell, and with the tools of a workstation or BusyBox's own, as on a firewall. Only the spacing may differ."""

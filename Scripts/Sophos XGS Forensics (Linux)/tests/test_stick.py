@@ -6,11 +6,14 @@ XGS_TEST_STICK names a folder for those packages (they are used again next time)
   sudo XGS_TEST_STICK=/var/tmp/xgs_packages python3 -m unittest discover -s tests -t tests -p test_stick.py
 Needs qemu-system-x86 and ovmf in addition to what the other tests need."""
 import concurrent.futures
+import fcntl
 import os
 import random
 import re
 import shutil
 import subprocess
+import tempfile
+import threading
 import unittest
 
 import fakefw
@@ -18,8 +21,28 @@ import helpers as H
 
 PACKAGES = os.environ.get("XGS_TEST_STICK", "")
 OVMF = "/usr/share/OVMF/OVMF_%s_4M%s.fd"
-DATA = 526336 * 512         # where the stick's data partition begins
+BOOT = 2048 * 512           # where the stick's boot partition begins
+DATA = 526336 * 512         # where its data partition begins
 ASKS = "Enter = now"        # the stick's countdown
+# typed into the stick's shell: tries to write to the internal disk, whatever its name is
+TRY = b"for d in /sys/block/sd*; do case $(readlink -f $d) in */usb*) ;; *) d=/dev/${d##*/}; echo try >$d; blockdev --getro $d ;; esac; done; echo $((41+1)); exit\n"
+
+
+def desktop(dev, done):
+    """Opens the new boot partition as soon as udev would let a desktop do it, and marks it as in use."""
+    while not done.wait(0.05):
+        with open(dev, "r+b", buffering=0) as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            fh.seek(BOOT)
+            sector = bytearray(fh.read(512))
+            if sector[71:78] == b"XGSBOOT":
+                sector[65] |= 1
+                fh.seek(BOOT)
+                fh.write(sector)
+                return
 
 
 def noise(path, mib, seed, every=3):
@@ -85,6 +108,7 @@ class StickTests(H.TempCase):
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
             if made.returncode:
                 raise AssertionError(made.stdout)
+            return made.stdout
         cls.vm, cls.loops, cls.cases = {}, {}, {}
         cls.others = subprocess.run(["blkid", "-c", os.devnull, "-t", "LABEL=XGSDATA", "-o", "device"], stdout=subprocess.PIPE).stdout.split()
         # one stick is written to a device, as in real life, the other one to a file
@@ -92,9 +116,18 @@ class StickTests(H.TempCase):
             fh.write(b"\x55\xaa" * 40000)
             fh.truncate(4 << 30)
         dev = fakefw.sh("losetup", "--find", "--show", p("big.img")).decode().strip()
+        # an old stick that the desktop has opened, in a folder with spaces in its name
+        old = tempfile.mkdtemp(prefix="Kali Linux ", dir="/mnt")
+        done = threading.Event()
         try:
-            build("--any-disk", dev)    # downloads the packages that the second one uses
+            fakefw.sh("mke2fs", "-q", "-t", "ext4", dev, "64M")
+            fakefw.sh("mount", dev, old)
+            threading.Thread(target=desktop, args=(dev, done), daemon=True).start()
+            cls.built = build("--any-disk", dev)        # downloads the packages that the second one uses
         finally:
+            done.set()
+            subprocess.run(["umount", dev], stderr=subprocess.DEVNULL)
+            os.rmdir(old)
             fakefw.sh("losetup", "--detach", dev)
         trees = {n: fakefw.build(p("fw_" + n), n == "bad") for n in ("clean", "bad")}
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -110,9 +143,12 @@ class StickTests(H.TempCase):
             "small": dict(stick="small.img", disks=[("nvme", noise(p("three.img"), 300, 5, 10))]),
             "full": dict(stick="small.img", disks=[("ahci", noise(p("first.img"), 16, 6)), ("nvme", noise(p("huge.img"), 560, 7, 1))]),
             "shell": dict(disks=[("ahci", noise(p("shell.img"), 16, 8))],
-                          steps=[(ASKS, b"xs"), ("Type 'exit' to power off", b"echo try >/dev/sda; blockdev --getro /dev/sda; echo $((41+1)); exit\n")]),
+                          steps=[(ASKS, b"xs"), ("Type 'exit' to power off", TRY)]),
             "off": dict(disks=[("ahci", noise(p("off.img"), 16, 9))], steps=[(ASKS, b"p")]),
         }
+        cls.signed = "Secure Boot files: yes" in cls.built
+        if not cls.signed:
+            del plans["secure"]         # Kali has no signed boot loader
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
             jobs = {n: pool.submit(Machine, p("vm_" + n), p(a.pop("stick", "big.img")), **a) for n, a in plans.items()}
             for n, j in jobs.items():
@@ -136,8 +172,14 @@ class StickTests(H.TempCase):
             self.assertTrue(vm.unchanged, name)
             self.assertEqual(vm.run.rc, 0, (name, vm.text[-2000:]))         # switched itself off
 
+    def test_builder_says_when_secure_boot_is_not_possible(self):
+        self.assertEqual("only where Secure Boot is switched off" in self.built, not self.signed)
+        with open("/etc/os-release") as fh:
+            if re.search(r"(?m)^ID=(debian|ubuntu)$", fh.read()):
+                self.assertTrue(self.signed)
+
     def test_copies_are_exact(self):
-        for name, count in (("bios", 3), ("uefi", 1), ("secure", 1)):
+        for name, count in (("bios", 3), ("uefi", 1)) + (("secure", 1),) * self.signed:
             vm = self.vm[name]
             self.assertIn("DONE. All copies are complete and verified.", vm.text, name)
             self.assertEqual(vm.field("status"), ["complete"])
@@ -149,7 +191,7 @@ class StickTests(H.TempCase):
         self.assertEqual(len(self.vm["bios"].field("skipped")), 1)          # the other USB disk
 
     def test_machine_details_and_firmware(self):
-        for name, boot, firmware in (("bios", "legacy", True), ("uefi", "uefi", True), ("secure", "uefi", False)):
+        for name, boot, firmware in (("bios", "legacy", True), ("uefi", "uefi", True)) + (("secure", "uefi", False),) * self.signed:
             vm = self.vm[name]
             self.assertEqual((vm.field("boot"), vm.field("serial")), ([boot], ["X21000TESTTEST1"]), name)
             self.assertEqual("file=firmware/bios_region.bin" in vm.field("firmware")[0], firmware, name)
@@ -171,7 +213,7 @@ class StickTests(H.TempCase):
         vm = self.vm["full"]
         self.assertIn("NOT COMPLETE", vm.text)
         self.assertEqual(vm.field("status"), ["incomplete"])
-        self.assertEqual([re.findall(r"name=(\w+) .* verified=(\w+)", d)[0] for d in vm.field("disk")], [("sda", "yes"), ("nvme0n1", "no")])      # the small one first
+        self.assertEqual([re.findall(r"name=(sd|nvme)\w+ .* verified=(\w+)", d)[0] for d in vm.field("disk")], [("sd", "yes"), ("nvme", "no")])     # the small one first
         self.assertIn("NOT COMPLETE", vm.read("imager.log"))                # there is room left for the logs
         self.assertTrue(os.listdir(os.path.join(vm.copies[0], "firmware/acpi")))
         self.assertEqual(self.cases["full"].returncode, 3, self.cases["full"].stdout[-2000:])

@@ -17,7 +17,7 @@
 #
 # Messages go to the screen and to the serial port. The full log is saved with the evidence.
 
-IMAGER_VERSION=1.0.0
+IMAGER_VERSION=1.0.1
 PATH=/bin:/sbin:/usr/bin:/usr/sbin; export PATH
 LC_ALL=C; export LC_ALL
 LOG=/run/imager.log
@@ -337,6 +337,8 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t tmpfs tmpfs /run
 mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+# built into Ubuntu's kernel, separate drivers in Debian's and Kali's
+modprobe -a -q crc32c_generic crc32c-intel crc32c-cryptoapi ext4 efivarfs 2>/dev/null
 [ ! -d /sys/firmware/efi ] || mount -t efivarfs -o ro efivarfs /sys/firmware/efi/efivars 2>/dev/null
 dmesg -n 1
 CONS=$(cat /sys/class/tty/console/active 2>/dev/null); CONS=${CONS:-console}

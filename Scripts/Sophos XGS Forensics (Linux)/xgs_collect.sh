@@ -34,7 +34,7 @@
 #                   RAW <disk> <skip> <count>  a piece of a disk, in MiB, straight from the device
 #                   QUIT
 
-XC_VER=1.1.1
+XC_VER=1.1.2
 XC_NONCE=${XC_NONCE:-local}
 XC_ROOT=${XC_ROOT:-}; XC_ROOT=${XC_ROOT%/}
 XC_MODE=${XC_MODE:-full}
@@ -493,7 +493,7 @@ xc_list() {
 xc_links() {
   xc_roots | while IFS= read -r xc_m; do
     case $xc_m in "$XC_ROOT"/var | "$XC_ROOT"/var/*) continue ;; esac
-    find "$xc_m" $XC_XDEV -type l -print0 2>/dev/null | xargs -0 -r stat -c '%N' 2>/dev/null
+    find "$xc_m" $XC_XDEV -type l -print0 2>/dev/null | QUOTING_STYLE=shell-escape-always xargs -0 -r stat -c '%N' 2>/dev/null
   done | xc_path | head -n 50000
 }
 # Files to hash, NUL-separated. /var also holds logs, reports and the database: large and

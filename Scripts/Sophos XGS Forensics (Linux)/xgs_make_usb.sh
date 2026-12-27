@@ -19,8 +19,9 @@
 #
 set -euo pipefail
 umask 022
+export LC_ALL=C                  # the script reads what apt prints, and apt translates it
 
-STICK_VERSION="1.0.0"
+STICK_VERSION="1.0.1"
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 HERE="$(dirname "$SCRIPT_PATH")"
 DEVICE=""
@@ -59,6 +60,23 @@ EOF
 die() { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "- $*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
+no_download() { die "$1. Nothing was written to a disk. Check the internet connection, run 'sudo apt-get update' and try again"; }
+# http.kali.org hands every file over to some mirror, and one mirror that does not answer is enough to
+# fail. On Kali, what is still missing is taken from Kali's own server instead. The checksums it must
+# have are in the signed package lists that apt already has.
+from_kali() {       # from_kali FOLDER PACKAGE...
+  local dir="$1" uri name size sum said=0
+  shift
+  grep -qs '^ID=kali$' /etc/os-release || return 0
+  while read -r uri name size sum; do
+    case "$uri $sum" in "'"*/pool/*" SHA"[25]*) ;; *) continue ;; esac
+    [ "$(stat -c %s "$dir/$name" 2>/dev/null)" != "$size" ] || continue
+    [ "$said" = 1 ] || info "a mirror did not answer: taking the rest from Kali's own server, https://kali.download"
+    said=1; uri="${uri//\'/}"; rm -f "$dir/$name"
+    /usr/lib/apt/apt-helper -q=2 download-file "https://kali.download/kali/pool/${uri#*/pool/}" "$dir/$name" "$sum" 2>&1 \
+      | grep -v 'unsandboxed as root' >&2 || true
+  done < <(apt-get download --print-uris "$@" 2>/dev/null)
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -127,7 +145,16 @@ if [ "${#NEED[@]}" -gt 0 ]; then
   a=n
   if [ "$AUTO_INSTALL" -eq 1 ]; then a=y; elif [ -t 0 ]; then read -r -p "Install them now? [y/N] " a; fi
   case "$a" in y|Y|yes) ;; *) die "install them first: sudo apt-get install ${NEED[*]}" ;; esac
-  if [ "$(id -u)" -eq 0 ]; then apt-get install -y "${NEED[@]}"; else sudo apt-get install -y "${NEED[@]}"; fi
+  ROOT=(); [ "$(id -u)" -eq 0 ] || ROOT=(sudo)
+  if ! "${ROOT[@]}" apt-get install -y "${NEED[@]}"; then
+    DEBS="$(mktemp -d "${TMPDIR:-/tmp}/xgs_tools.XXXXXX")"
+    trap 'rm -rf "$DEBS"' EXIT
+    mapfile -t ALL < <(apt-get -qq --print-uris install "${NEED[@]}" 2>/dev/null | sed -n "s/^'[^']*' \([^_ ]*\)_.*/\1/p")
+    [ "${#ALL[@]}" -eq 0 ] || from_kali "$DEBS" "${ALL[@]}"
+    mkdir "$DEBS/partial"            # apt takes what is in this folder and has the right checksum
+    "${ROOT[@]}" apt-get -o Dir::Cache::Archives="$DEBS" install -y "${NEED[@]}" || no_download "apt could not install: ${NEED[*]}"
+    "${ROOT[@]}" rm -rf "$DEBS"
+  fi
 fi
 
 if [ -n "$DEVICE" ] && [ "$YES" -eq 0 ]; then
@@ -154,8 +181,13 @@ for meta in linux-image-generic linux-image-amd64; do
   [ -z "$KVER" ] || break
 done
 [ -n "$KVER" ] || die "apt does not know a kernel package (linux-image-generic or linux-image-amd64). Run: sudo apt-get update"
-LIST_PKGS=("linux-image-$KVER" busybox-static dc3dd zstd libc6 libgcc-s1 zlib1g liblzma5 liblz4-1 grub-pc-bin grub-efi-amd64-bin)
-OPTIONAL=("linux-modules-$KVER" "linux-modules-extra-$KVER" shim-signed shim-helpers-amd64-signed grub-efi-amd64-signed)
+# The kernel is one package or several: newer Kali and Debian versions keep the kernel file, the drivers
+# and the lists of drivers in packages of their own, with the same version in the name.
+mapfile -t PARTS < <(apt-cache depends "linux-image-$KVER" 2>/dev/null | sed -n 's/^ *Depends: \(linux-.*\)$/\1/p' | grep -F -- "-$KVER" | sort -u)
+# every library package that dc3dd and zstd lead to; which ones differs from version to version
+mapfile -t LIBS < <(apt-cache depends -i --recurse dc3dd zstd libc6 libgcc-s1 2>/dev/null | sed -n 's/^\(z*lib[^ :]*\)$/\1/p' | sort -u)
+LIST_PKGS=("linux-image-$KVER" "${PARTS[@]}" busybox-static dc3dd zstd "${LIBS[@]}" grub-pc-bin grub-efi-amd64-bin)
+OPTIONAL=("linux-modules-extra-$KVER" shim-signed shim-helpers-amd64-signed grub-efi-amd64-signed)
 AVAILABLE="$(apt-cache show --no-all-versions "${LIST_PKGS[@]}" "${OPTIONAL[@]}" 2>/dev/null | sed -n 's/^Package: //p')" || true
 known() { grep -qxF "$1" <<<"$AVAILABLE"; }
 for p in "${LIST_PKGS[@]}"; do known "$p" || die "package not available: $p. On Ubuntu, the universe repository must be enabled"; done
@@ -169,6 +201,7 @@ done
 if [ "${#TODO[@]}" -gt 0 ]; then
   info "downloading ${#TODO[@]} packages"
   (cd "$PKGS" && apt-get -q=2 download "${TODO[@]}") 2>&1 | grep -v 'unsandboxed as root' >&2 || true
+  from_kali "$PKGS" "${TODO[@]}"
 fi
 # drivers that have nothing to do with disks, USB or keyboards are left out: it saves a lot of time
 unpack() {
@@ -180,7 +213,7 @@ unpack() {
 JOBS=()
 for p in "${LIST_PKGS[@]}"; do
   found=("$PKGS/${p}"_*.deb)
-  [ -f "${found[0]}" ] || die "download failed: $p. Run 'sudo apt-get update' and try again"
+  [ -f "${found[0]}" ] || no_download "download failed: $p"
   unpack "${found[0]}" & JOBS+=("$!")
 done
 for j in "${JOBS[@]}"; do wait "$j" || die "a package cannot be unpacked. Delete the --packages folder, if you use one, and try again"; done
@@ -188,11 +221,20 @@ for j in "${JOBS[@]}"; do wait "$j" || die "a package cannot be unpacked. Delete
 # ------------------------------------------------------------------ memory-only system
 info "building the memory-only system"
 mkdir -p "$R"/{bin,sbin,dev,proc,sys,run,data,tmp,etc,usr/bin,usr/sbin}
-BB="$(find "$X" -type f -name busybox | head -n 1)"
+BB="$(find "$X" -type f -path '*bin/busybox' | head -n 1)"
 [ -n "$BB" ] || die "BusyBox not found in its package"
 install -m 755 "$BB" "$R/bin/busybox"
 while IFS= read -r a; do [ "$a" = busybox ] || ln -sf busybox "$R/bin/$a"; done < <("$BB" --list)
-find_x() { find "$X" \( -type f -o -type l \) -name "$1" | head -n 1; }
+ln -s ../bin/busybox "$R/sbin/modprobe"          # the kernel itself asks for drivers under this name
+# a library from the downloaded packages. Absolute links are skipped: from here they lead to this
+# computer's own files, which can be another version.
+find_x() {
+  local f
+  while IFS= read -r f; do
+    case "$(readlink "$f")" in /*) continue ;; esac
+    if [ "$(head -c 4 "$f" 2>/dev/null | tail -c 3)" = ELF ]; then printf '%s\n' "$f"; return 0; fi
+  done < <(find "$X" \( -type f -o -type l \) -name "$1")
+}
 for t in dc3dd zstd; do
   f="$(find "$X" -type f -path '*bin/*' -name "$t" | head -n 1)"
   [ -n "$f" ] || die "$t not found in its package"
@@ -205,6 +247,10 @@ for t in dc3dd zstd; do
     d="$R/lib/x86_64-linux-gnu"; case "$so" in */ld-linux*) d="$R/lib64" ;; esac
     mkdir -p "$d"; cp -Lf "$l" "$d/${so##*/}"; chmod 755 "$d/${so##*/}"
   done < <(ldd "$f" | awk '$1 !~ /^linux-vdso/ { print $1 }'; echo libgcc_s.so.1)
+  # it has to run with nothing but these files
+  L="$("$R/lib64/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$R/lib/x86_64-linux-gnu" --list "$R/bin/$t" 2>&1)" || die "$t does not run on the stick: $L"
+  L="$(grep -F '=>' <<<"$L" | grep -vF "=> $R/")" || true
+  [ -z "$L" ] || die "$t does not run on the stick, it lacks: $L"
 done
 install -m 755 "$HERE/usb/imager.sh" "$R/init"
 install -m 755 "$HERE/xgs_collect.sh" "$R/xgs_collect.sh"
@@ -216,7 +262,7 @@ depmod -b "$X" "$KVER"
 DRIVERS=(ahci ata_piix ata_generic nvme vmd mmc_block sdhci-pci sdhci-acpi rtsx_pci_sdmmc ufshcd-pci
          xhci-pci ehci-pci uhci-hcd ohci-pci usb-storage uas usbhid hid-generic
          sd_mod virtio_pci virtio_blk virtio_scsi megaraid_sas mpt3sas aacraid smartpqi hpsa
-         ext4 crc32c_generic crc32c-intel efivarfs pcspkr)
+         ext4 crc32c_generic crc32c-intel crc32c-cryptoapi efivarfs pcspkr)
 MD="$R/lib/modules/$KVER"; mkdir -p "$MD"
 for m in "${DRIVERS[@]}"; do
   if ! deps="$(modprobe -d "$X" -S "$KVER" --show-depends "$m" 2>/dev/null)"; then
@@ -245,7 +291,9 @@ done)"
 B="$WORK/boot"
 mkdir -p "$B"/{xgs,boot/grub,EFI/BOOT}
 (cd "$R" && find . -print0 | LC_ALL=C sort -z | cpio -0 --quiet -o -H newc -R 0:0) | gzip -9n >"$B/xgs/initrd.img"
-cp "$(find "$X/boot" -name "vmlinuz-$KVER" | head -n 1)" "$B/xgs/vmlinuz"
+KERNEL="$(find "$X" -type f \( -path "*/boot/vmlinuz-$KVER" -o -path "*/modules/$KVER/vmlinuz" \) | head -n 1)"
+[ -n "$KERNEL" ] || die "the kernel itself is not in the downloaded packages"
+cp "$KERNEL" "$B/xgs/vmlinuz"
 
 # ------------------------------------------------------------------ boot loader
 UUID="$(cat /proc/sys/kernel/random/uuid)"
@@ -312,9 +360,12 @@ mkfs.vfat -F 32 -n XGSBOOT -h "$START" -C "$WORK/boot.fat" $((BOOT_MIB * 1024)) 
 MTOOLS_SKIP_CHECK=1 mcopy -s -i "$WORK/boot.fat" "$B"/* ::/
 
 if [ -n "$DEVICE" ]; then
-  while IFS= read -r p; do
-    if [ -n "$p" ]; then umount "$p" || die "cannot unmount $p"; fi
-  done < <(lsblk -nro MOUNTPOINT "$DEVICE")
+  while read -r p m; do
+    if [ -n "$m" ]; then umount -A "$p" || die "cannot unmount $p. Close what is using it; nothing was written"; fi
+  done < <(lsblk -nrpo NAME,MOUNTPOINT "$DEVICE")
+  # with this lock, a desktop does not open the new partitions before they are complete and checked
+  exec 9<>"$DEVICE"
+  flock -w 30 9 || die "another program is using $DEVICE. Nothing was written"
   info "writing $DEVICE"
   wipefs -aq "$DEVICE"
   TOTAL=$(($(blockdev --getsize64 "$DEVICE") / 512))
@@ -350,10 +401,15 @@ mke2fs "${FSOPT[@]}" -O '^orphan_file,^metadata_csum_seed' -E "$EXT" "$TARGET" "
 
 # ------------------------------------------------------------------ read back
 sync
-[ -z "$DEVICE" ] || { blockdev --flushbufs "$DEVICE"; blockdev --rereadpt "$DEVICE" 2>/dev/null || true; }
+[ -z "$DEVICE" ] || blockdev --flushbufs "$DEVICE"
 dd if="$TARGET" bs=512 skip="$START" count="$BOOT_SECTORS" status=none | cmp -s - "$WORK/boot.fat" \
   || die "the boot partition does not read back correctly: the stick may be faulty"
-echo "Done: $TARGET is ready ($((KIB / 1024)) MiB for disk copies; Secure Boot files: $SIGNED)." >&2
 if [ -n "$DEVICE" ]; then
-  echo "Next: shut the firewall down, plug the stick in and switch the firewall on." >&2
+  exec 9>&-
+  blockdev --rereadpt "$DEVICE" 2>/dev/null || true
+fi
+echo "Done: $TARGET is ready ($((KIB / 1024)) MiB for disk copies; Secure Boot files: $SIGNED)." >&2
+[ "$SIGNED" = yes ] || echo "This distribution has no signed boot files, so the stick starts only where Secure Boot is switched off." >&2
+if [ -n "$DEVICE" ]; then
+  echo "Next: eject the stick, shut the firewall down, plug the stick into it and switch it on." >&2
 fi

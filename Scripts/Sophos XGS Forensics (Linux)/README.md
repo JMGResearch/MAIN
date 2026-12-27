@@ -41,7 +41,7 @@ A clean result is not proof that a firewall is clean.
 - Linux with Bash 4.4+, GNU coreutils, findutils and grep, Python 3.8+.
 - Running firewall: `ssh`, or a USB serial adapter. The advanced shell must be available (it is not on some trial and home versions).
 - Disk copies: root (read-only mounts), `e2fsprogs`, `util-linux`, `zstd`.
-- Building the stick: Debian or Ubuntu on x86-64, internet access for `apt`.
+- Building the stick: Debian, Kali or Ubuntu on x86-64, internet access for `apt`.
 - Optional: `yara`, `clamscan`. A missing tool is offered for installation (`apt`), never installed silently unless you pass `--auto-install`.
 
 Disk images come from a machine that may be compromised, and the workstation's kernel reads their file systems. Use a dedicated computer or a virtual machine.
@@ -77,6 +77,10 @@ sudo ./xgs_make_usb.sh /dev/sdX        # ERASES that stick
 ```
 
 Take a stick, or better a USB SSD, larger than the firewall's storage (XGS desktop models 16 to 64 GB, rack models up to 480 GB and more). If it is smaller, the copies are compressed. If even that does not fit, the smallest disks are saved first and the copy is marked as incomplete.
+
+Sticks built on Debian or Ubuntu have signed boot files. Kali has none: such a stick starts only where Secure Boot is switched off.
+
+On Kali, packages that a mirror does not deliver come from Kali's own server, `https://kali.download`. `apt`'s signed package lists are used to check them.
 
 1. Collect from the running firewall if you can, then shut it down from its menu (7).
 2. Plug the stick in and switch the firewall on. If its own system starts instead, choose the USB stick in the BIOS setup or boot menu.
